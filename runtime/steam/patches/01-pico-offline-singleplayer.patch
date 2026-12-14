@@ -1,0 +1,427 @@
+diff --git a/dll/dll/network.h b/dll/dll/network.h
+index c62756a..76204ff 100644
+--- a/dll/dll/network.h
++++ b/dll/dll/network.h
+@@ -19,7 +19,9 @@
+ #define NETWORK_INCLUDE
+ 
+ #include "base.h"
++#ifndef GBE_NO_CURL
+ #include <curl/curl.h>
++#endif
+ 
+ #define DEFAULT_PORT 47584
+ #define NUM_QUERY_PORTS 10
+diff --git a/dll/dll/steam_http.h b/dll/dll/steam_http.h
+index 0b85edd..7d28bec 100644
+--- a/dll/dll/steam_http.h
++++ b/dll/dll/steam_http.h
+@@ -19,7 +19,9 @@
+ #define __INCLUDED_STEAM_HTTP_H__
+ 
+ #include "base.h"
++#ifndef GBE_NO_CURL
+ #include <curl/curl.h>
++#endif
+ 
+ 
+ struct Steam_Http_Request {
+diff --git a/dll/dll/steam_matchmaking_servers.h b/dll/dll/steam_matchmaking_servers.h
+index 78a8ac4..e5e9141 100644
+--- a/dll/dll/steam_matchmaking_servers.h
++++ b/dll/dll/steam_matchmaking_servers.h
+@@ -20,7 +20,9 @@
+ 
+ #include "base.h"
+ #include "common_helpers/forgettable_memory.hpp"
++#ifndef GBE_NO_SSQ
+ #include <ssq/a2s.h>
++#endif
+ 
+ struct Steam_Matchmaking_Servers_Direct_IP_Request {
+ 	HServerQuery id{};
+diff --git a/dll/dll/voicechat.h b/dll/dll/voicechat.h
+index b2826dc..7e5ff59 100644
+--- a/dll/dll/voicechat.h
++++ b/dll/dll/voicechat.h
+@@ -19,8 +19,10 @@
+ #define VOICECHAT_INCLUDE_H
+ 
+ #include "base.h"
++#ifndef GBE_NO_VOICECHAT
+ #include <opus/opus.h>
+ #include <portaudio.h>
++#endif
+ 
+ // recording: how many mic samples are recorded in 1 second
+ // playback: ???
+@@ -63,8 +65,10 @@ class VoiceChat
+     std::atomic<bool> isRecording{ false };
+     std::recursive_mutex inputMutex;
+     std::queue<std::vector<uint8_t>> encodedQueue;
++#ifndef GBE_NO_VOICECHAT
+     OpusEncoder* encoder = nullptr;
+     PaStream* inputStream = nullptr;
++#endif
+     // --- recording
+ 
+     // --- playback
+@@ -72,13 +76,16 @@ class VoiceChat
+     std::recursive_mutex playbackQueueMutex;
+     std::queue<VoicePacket> playbackQueue;
+     std::recursive_mutex decoderMapMutex;
++#ifndef GBE_NO_VOICECHAT
+     std::unordered_map<uint64_t, OpusDecoder*> decoderMap; // TODO do we need a decoder for each user?
+     PaStream* outputStream = nullptr;
++#endif
+     // --- playback
+ 
+     void cleanupVoiceRecordingInternal();
+     void cleanupPlaybackInternal();
+ 
++#ifndef GBE_NO_VOICECHAT
+     // recording callback
+     static int inputCallback(const void* input, void*, unsigned long frameCount,
+         const PaStreamCallbackTimeInfo*, PaStreamCallbackFlags, void*);
+@@ -86,6 +93,7 @@ class VoiceChat
+     // playback callback
+     static int outputCallback(const void*, void* output, unsigned long frameCount,
+         const PaStreamCallbackTimeInfo*, PaStreamCallbackFlags, void*);
++#endif
+ 
+ public:
+     VoiceChat() = default;
+diff --git a/dll/network.cpp b/dll/network.cpp
+index 0a46e53..46f35bd 100644
+--- a/dll/network.cpp
++++ b/dll/network.cpp
+@@ -750,6 +750,9 @@ Networking::Networking(CSteamID id, uint32 appid, uint16 port, std::set<IP_PORT>
+         enabled = false;
+         udp_socket = -1;
+         tcp_socket = -1;
++        // Keep local IDs registered so in-process loopback (e.g. ISteamNetworkingSockets
++        // CreateSocketPair used by Source 2 single-player listen server) works with zero OS sockets.
++        ids.push_back(id);
+         return;
+     }
+ 
+@@ -824,11 +827,13 @@ Networking::Networking(CSteamID id, uint32 appid, uint16 port, std::set<IP_PORT>
+         PRINT_DEBUG("TCP: could not initialize %i", get_last_error());
+     }
+ 
++#ifndef GBE_NO_CURL
+     if (curl_global_init(CURL_GLOBAL_ALL) == 0) {
+         PRINT_DEBUG("CURL successful");
+     } else {
+         PRINT_DEBUG("CURL: could not initialize");
+     }
++#endif
+  
+     if (is_socket_valid(udp_socket) && is_socket_valid(tcp_socket)) {
+         PRINT_DEBUG("Networking initialized successfully on udp: %u tcp: %u", udp_port, tcp_port);
+@@ -855,7 +860,9 @@ Networking::~Networking()
+     kill_socket(udp_socket);
+     kill_socket(tcp_socket);
+ 
++#ifndef GBE_NO_CURL
+     curl_global_cleanup();
++#endif
+ }
+ 
+ Common_Message Networking::create_announce(bool request)
+@@ -911,7 +918,21 @@ void Networking::Run()
+     double time_extra = std::chrono::duration_cast<std::chrono::duration<double>>(now - last_run).count();
+     last_run = now;
+ 
+-    if (!enabled || ids.size() == 0) {
++    if (ids.size() == 0) {
++        return;
++    }
++
++    if (!enabled) {
++        // Offline / no-socket mode: deliver queued in-process loopback messages only.
++        if (!local_send.empty()) {
++            std::vector<Common_Message> local_send_copy = std::move(local_send);
++            local_send.clear();
++            for (auto & m : local_send_copy) {
++                m.set_source_ip(ntohl(own_ip));
++                m.set_source_port(ntohs(udp_port));
++                do_callbacks_message(&m);
++            }
++        }
+         return;
+     }
+ 
+@@ -1140,7 +1161,6 @@ void Networking::Run()
+ 
+ void Networking::addListenId(CSteamID id)
+ {
+-    if (!enabled) return;
+     auto i = std::find(ids.begin(), ids.end(), id);
+     if (i != ids.end()) {
+         return;
+@@ -1148,7 +1168,9 @@ void Networking::addListenId(CSteamID id)
+ 
+     PRINT_DEBUG("ADDED ID %llu", (uint64)id.ConvertToUint64());
+     ids.push_back(id);
+-    send_announce_broadcasts();
++    if (enabled) {
++        send_announce_broadcasts();
++    }
+     return;
+ }
+ 
+@@ -1197,22 +1219,23 @@ uint16 Networking::getPort(CSteamID id)
+ 
+ bool Networking::sendTo(Common_Message *msg, bool reliable, Connection *conn)
+ {
+-    if (!enabled) return false;
+-
+-    size_t size = msg->ByteSizeLong();
+-    if (size >= MAX_UDP_SIZE) reliable = true; //too big for UDP
+-
+-    bool ret = false;
+     CSteamID dest_id((uint64)msg->dest_id());
+     if (std::find(ids.begin(), ids.end(), dest_id) != ids.end()) {
+         PRINT_DEBUG("sending to self");
+         if (!conn) {
+             PRINT_DEBUG("local send");
+             local_send.push_back(*msg);
+-            ret = true;
++            return true;
+         }
+     }
+ 
++    if (!enabled) return false;
++
++    size_t size = msg->ByteSizeLong();
++    if (size >= MAX_UDP_SIZE) reliable = true; //too big for UDP
++
++    bool ret = false;
++
+     if (!conn) {
+         conn = find_connection(dest_id, this->appid);
+     }
+diff --git a/dll/settings_parser.cpp b/dll/settings_parser.cpp
+index b0c9d55..4f1baa8 100644
+--- a/dll/settings_parser.cpp
++++ b/dll/settings_parser.cpp
+@@ -1894,8 +1894,13 @@ static void parse_simple_features(class Settings *settings_client, class Setting
+     settings_server->is_under_proton = ini.GetBoolValue("main::general", "is_under_proton", settings_server->is_under_proton);
+ 
+     // [main::connectivity]
+-    settings_client->disable_networking = ini.GetBoolValue("main::connectivity", "disable_networking", settings_client->disable_networking);
+-    settings_server->disable_networking = ini.GetBoolValue("main::connectivity", "disable_networking", settings_server->disable_networking);
++    bool legacy_disable_networking = common_helpers::file_exist(Local_Storage::get_game_settings_path() + "disable_networking.txt");
++    settings_client->disable_networking = legacy_disable_networking || ini.GetBoolValue("main::connectivity", "disable_networking", settings_client->disable_networking);
++    settings_server->disable_networking = legacy_disable_networking || ini.GetBoolValue("main::connectivity", "disable_networking", settings_server->disable_networking);
++    if (common_helpers::file_exist(Local_Storage::get_game_settings_path() + "disable_overlay.txt")) {
++        settings_client->disable_overlay = true;
++        settings_server->disable_overlay = true;
++    }
+ 
+     settings_client->disable_sharing_stats_with_gameserver = ini.GetBoolValue("main::connectivity", "disable_sharing_stats_with_gameserver", settings_client->disable_sharing_stats_with_gameserver);
+     settings_server->disable_sharing_stats_with_gameserver = ini.GetBoolValue("main::connectivity", "disable_sharing_stats_with_gameserver", settings_server->disable_sharing_stats_with_gameserver);
+@@ -2205,7 +2210,7 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
+     // Supported languages
+     std::set<std::string> supported_languages(parse_supported_languages(local_storage, language));
+ 
+-    bool steam_offline_mode = ini.GetBoolValue("main::connectivity", "offline", false);
++    bool steam_offline_mode = common_helpers::file_exist(steam_settings_path + "offline.txt") || ini.GetBoolValue("main::connectivity", "offline", false);
+     if (steam_offline_mode) {
+         PRINT_DEBUG("setting emu to offline mode");
+     }
+diff --git a/dll/steam_client.cpp b/dll/steam_client.cpp
+index b10c7df..7e1d52c 100644
+--- a/dll/steam_client.cpp
++++ b/dll/steam_client.cpp
+@@ -386,8 +386,10 @@ HSteamUser Steam_Client::ConnectToGlobalUser( HSteamPipe hSteamPipe )
+         // hence all run_callbacks() will never run, which might break the assumption that these callbacks are always run
+         // also networking callbacks won't run
+         // hence we spawn the background thread here which trigger all run_callbacks() and run networking callbacks
+-        PRINT_DEBUG("started background thread");
+-        background_thread->start(this);
++        if (!settings_client->disable_networking || settings_client->record_playtime) {
++            PRINT_DEBUG("started background thread");
++            background_thread->start(this);
++        }
+ 
+         steam_overlay->SetupOverlay();
+     }
+@@ -411,8 +413,10 @@ HSteamUser Steam_Client::CreateLocalUser( HSteamPipe *phSteamPipe, EAccountType
+     serverInit();
+ 
+     // gameservers don't call ConnectToGlobalUser(), instead they call this function
+-    PRINT_DEBUG("started background thread");
+-    background_thread->start(this);
++    if (!settings_server->disable_networking) {
++        PRINT_DEBUG("started background thread");
++        background_thread->start(this);
++    }
+ 
+     HSteamPipe pipe = CreateSteamPipe();
+     if (phSteamPipe) *phSteamPipe = pipe;
+diff --git a/dll/steam_http.cpp b/dll/steam_http.cpp
+index 983a401..7178fd9 100644
+--- a/dll/steam_http.cpp
++++ b/dll/steam_http.cpp
+@@ -261,6 +261,7 @@ bool Steam_HTTP::SetHTTPRequestGetOrPostParameter( HTTPRequestHandle hRequest, c
+     return true;
+ }
+ 
++#ifndef GBE_NO_CURL
+ static int curl_debug_trace(
+     CURL *handle, curl_infotype type,
+     char *data, size_t size,
+@@ -284,6 +285,7 @@ static int curl_debug_trace(
+     PRINT_DEBUG("%s", text.c_str());
+     return 0;
+ }
++#endif
+ 
+ 
+ void Steam_HTTP::online_http_request(Steam_Http_Request *request, SteamAPICall_t call_res_id)
+@@ -342,6 +344,12 @@ void Steam_HTTP::online_http_request(Steam_Http_Request *request, SteamAPICall_t
+         send_callresult();
+         return;
+     }
++#ifdef GBE_NO_CURL
++    fclose(hfile);
++    PRINT_DEBUG("CURL disabled at compile time (GBE_NO_CURL)");
++    send_callresult();
++    return;
++#else
+     CURL *chttp = curl_easy_init();
+     if (!chttp) {
+         fclose(hfile);
+@@ -467,6 +475,7 @@ void Steam_HTTP::online_http_request(Steam_Http_Request *request, SteamAPICall_t
+     }
+     
+     send_callresult();
++#endif
+ }
+ 
+ // Sends the HTTP request, will return false on a bad handle, otherwise use SteamCallHandle to wait on
+diff --git a/dll/steam_matchmaking_servers.cpp b/dll/steam_matchmaking_servers.cpp
+index 71506e4..0d309cf 100644
+--- a/dll/steam_matchmaking_servers.cpp
++++ b/dll/steam_matchmaking_servers.cpp
+@@ -628,6 +628,7 @@ void Steam_Matchmaking_Servers::server_details(Gameserver *g, gameserveritem_t *
+         query_port = g->port();
+     }
+ 
++#ifndef GBE_NO_SSQ
+     if (settings->matchmaking_server_details_via_source_query) {
+         unsigned char ip[4]{};
+         char newip[24]{};
+@@ -694,6 +695,7 @@ void Steam_Matchmaking_Servers::server_details(Gameserver *g, gameserveritem_t *
+ 
+         if (ssq != NULL) ssq_server_free(ssq);
+     }
++#endif
+ 
+     server->m_NetAdr.Init(g->ip(), query_port, g->port());
+     server->m_nPing = latency;
+@@ -736,6 +738,7 @@ void Steam_Matchmaking_Servers::server_details_players(Gameserver *g, Steam_Matc
+         query_port = g->port();
+     }
+ 
++#ifndef GBE_NO_SSQ
+     if (settings->matchmaking_server_details_via_source_query) {
+         unsigned char ip[4]{};
+         char newip[24];
+@@ -769,7 +772,9 @@ void Steam_Matchmaking_Servers::server_details_players(Gameserver *g, Steam_Matc
+         }
+ 
+         if (ssq != NULL) ssq_server_free(ssq);
+-    } else if (!settings->matchmaking_server_details_via_source_query) { // original behavior
++    } else
++#endif
++    if (!settings->matchmaking_server_details_via_source_query) { // original behavior
+         uint32_t number_players = g->num_players();
+         PRINT_DEBUG("  players: %u", number_players);
+ 
+@@ -791,6 +796,7 @@ void Steam_Matchmaking_Servers::server_details_rules(Gameserver *g, Steam_Matchm
+         query_port = g->port();
+     }
+ 
++#ifndef GBE_NO_SSQ
+     if (settings->matchmaking_server_details_via_source_query) {
+         unsigned char ip[4]{};
+         char newip[24];
+@@ -823,7 +829,9 @@ void Steam_Matchmaking_Servers::server_details_rules(Gameserver *g, Steam_Matchm
+         }
+ 
+         if (ssq != NULL) ssq_server_free(ssq);
+-    } else if (!settings->matchmaking_server_details_via_source_query) { // original behavior
++    } else
++#endif
++    if (!settings->matchmaking_server_details_via_source_query) { // original behavior
+         int number_rules = (int)g->values().size();
+         PRINT_DEBUG("  rules: %i", number_rules);
+         auto rule = g->values().begin();
+diff --git a/dll/steam_networking_sockets.cpp b/dll/steam_networking_sockets.cpp
+index 2a38fd1..8241293 100644
+--- a/dll/steam_networking_sockets.cpp
++++ b/dll/steam_networking_sockets.cpp
+@@ -1024,6 +1024,7 @@ int Steam_Networking_Sockets::ReceiveMessagesOnConnection( HSteamNetConnection h
+     PRINT_DEBUG("%u %i", hConn, nMaxMessages);
+     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+     if (!ppOutMessages || !nMaxMessages) return 0;
++    if (settings->disable_networking) network->Run();
+ 
+     SteamNetworkingMessage_t *msg = NULL;
+     int messages = 0;
+@@ -1049,6 +1050,7 @@ int Steam_Networking_Sockets::ReceiveMessagesOnListenSocket( HSteamListenSocket
+     PRINT_DEBUG("%u %i", hSocket, nMaxMessages);
+     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+     if (!ppOutMessages || !nMaxMessages) return 0;
++    if (settings->disable_networking) network->Run();
+ 
+     SteamNetworkingMessage_t *msg = NULL;
+     int messages = 0;
+@@ -1560,6 +1562,7 @@ int Steam_Networking_Sockets::ReceiveMessagesOnPollGroup( HSteamNetPollGroup hPo
+ {
+     PRINT_DEBUG("%u %i", hPollGroup, nMaxMessages);
+     std::lock_guard<std::recursive_mutex> lock(global_mutex);
++    if (settings->disable_networking) network->Run();
+     auto group = sbcs->poll_groups.find(hPollGroup);
+     if (group == sbcs->poll_groups.end()) {
+         return 0;
+diff --git a/dll/voicechat.cpp b/dll/voicechat.cpp
+index 958d171..018aa92 100644
+--- a/dll/voicechat.cpp
++++ b/dll/voicechat.cpp
+@@ -17,6 +17,26 @@
+ 
+ #include "dll/voicechat.h"
+ 
++#ifdef GBE_NO_VOICECHAT
++void VoiceChat::cleanupVoiceRecordingInternal() { isRecording = false; }
++void VoiceChat::cleanupPlaybackInternal() { isPlaying = false; }
++VoiceChat::~VoiceChat() {}
++bool VoiceChat::InitVoiceSystem() { return false; }
++void VoiceChat::ShutdownVoiceSystem() { isSystemInited = false; }
++bool VoiceChat::StartVoiceRecording() { return false; }
++void VoiceChat::StopVoiceRecording() { isRecording = false; }
++bool VoiceChat::StartVoicePlayback() { return false; }
++void VoiceChat::StopVoicePlayback() { isPlaying = false; }
++EVoiceResult VoiceChat::GetAvailableVoice(uint32_t* pcbCompressed) { if (pcbCompressed) *pcbCompressed = 0; return k_EVoiceResultNoData; }
++EVoiceResult VoiceChat::GetVoice(bool, void*, uint32_t, uint32_t* nBytesWritten) { if (nBytesWritten) *nBytesWritten = 0; return k_EVoiceResultNoData; }
++EVoiceResult VoiceChat::DecompressVoice(const void*, uint32_t, void*, uint32_t, uint32_t* nBytesWritten, uint32_t) { if (nBytesWritten) *nBytesWritten = 0; return k_EVoiceResultNoData; }
++void VoiceChat::QueueAudioPlayback(uint64_t, const uint8_t*, size_t) {}
++bool VoiceChat::IsVoiceSystemInitialized() const { return false; }
++bool VoiceChat::IsRecordingActive() const { return false; }
++bool VoiceChat::IsPlaybackActive() const { return false; }
++#else
++
++
+ 
+ void VoiceChat::cleanupVoiceRecordingInternal()
+ {
+@@ -429,3 +449,5 @@ bool VoiceChat::IsPlaybackActive() const
+ {
+     return isPlaying;
+ }
++
++#endif // GBE_NO_VOICECHAT

@@ -1,0 +1,9 @@
+{
+  global:
+    Steam*;
+    g_pSteam*;
+    GetHSteamPipe;
+    GetHSteamUser;
+  local:
+    *;
+};

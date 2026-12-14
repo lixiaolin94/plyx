@@ -1,0 +1,52 @@
+# Local developer environment & scratch notes
+.env
+.env.local
+local.properties
+local_notes/
+runtime/turnip/*.local.ini
+
+# User-supplied legal Steam depots, saves, and signing secrets (NEVER commit)
+hlvr-arm64/
+.DepotDownloader/
+*.vpk
+my-alyx-saves/
+*.jks
+*.keystore
+*.p12
+keystore.properties
+signing.properties
+
+# Build artifacts & signed APKs
+build/
+third_party/
+tools/out/
+*.log
+runtime/*/out/
+android/build/
+android/.gradle/
+android/app/build/
+android/**/.cxx/
+android/**/.gradle/
+android/**/local.properties
+*.apk
+*.apk.idsig
+*.idsig
+
+# Device backups & archives
+backups/
+*.tar.gz
+*.rgba
+
+# Python caches
+**/__pycache__/
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

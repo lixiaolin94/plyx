@@ -1,0 +1,11 @@
+schinese
+english
+tchinese
+japanese
+koreana
+russian
+french
+german
+spanish
+italian
+polish

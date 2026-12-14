@@ -1,0 +1,20 @@
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+index 4e33667..51eed32 100644
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -25,6 +25,15 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
+       if (nir_intrinsic_has_offset_shift(instr))
+          offset <<= nir_intrinsic_offset_shift(instr);
+       size = nir_intrinsic_dest_components(instr) * 4;
++   } else if (instr->intrinsic == nir_intrinsic_load_ubo &&
++              !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS)) {
++      /* Dynamic UBO offsets may index outside nir_intrinsic_range() at runtime,
++       * relying on hardware ldc bounds checking (Vulkan robustBufferAccess).
++       * Lowering unchecked indirect load_ubo to relative const-file reads
++       * (c<a0.x+base>) leaks out-of-bounds const-file garbage (e.g. HL:A
++       * vr_eyeball_vulkan_50_ps flashing NPC eyes). Keep them as hardware ldc.
++       */
++      return false;
+    }
+ 
+    /* If we haven't figured out the range accessed in the UBO, bail. */

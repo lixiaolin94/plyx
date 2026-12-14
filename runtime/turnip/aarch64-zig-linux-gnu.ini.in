@@ -1,0 +1,20 @@
+[binaries]
+c = '@REPO_ROOT@/runtime/turnip/toolchain/zig-cc-aarch64.sh'
+cpp = '@REPO_ROOT@/runtime/turnip/toolchain/zig-cxx-aarch64.sh'
+ar = '@REPO_ROOT@/runtime/turnip/toolchain/zig-ar.sh'
+ranlib = '@REPO_ROOT@/runtime/turnip/toolchain/zig-ranlib.sh'
+strip = '@REPO_ROOT@/runtime/turnip/toolchain/llvm-strip.sh'
+pkg-config = '@REPO_ROOT@/runtime/turnip/toolchain/pkg-config-arm64.sh'
+pkgconfig = '@REPO_ROOT@/runtime/turnip/toolchain/pkg-config-arm64.sh'
+
+[built-in options]
+c_args = ['-isystem', '@REPO_ROOT@/third_party/sysroot-arm64/usr/include/aarch64-linux-gnu', '-isystem', '@REPO_ROOT@/third_party/sysroot-arm64/usr/include', '-O3', '-mcpu=oryon_1-aes-sha3-sm4-rand-spe', '-fno-plt']
+cpp_args = ['-isystem', '@REPO_ROOT@/third_party/sysroot-arm64/usr/include/aarch64-linux-gnu', '-isystem', '@REPO_ROOT@/third_party/sysroot-arm64/usr/include', '-O3', '-mcpu=oryon_1-aes-sha3-sm4-rand-spe', '-fno-plt']
+c_link_args = ['-L@REPO_ROOT@/third_party/sysroot-arm64/usr/lib/aarch64-linux-gnu', '-Wl,-rpath-link,@REPO_ROOT@/third_party/sysroot-arm64/usr/lib/aarch64-linux-gnu']
+cpp_link_args = ['-L@REPO_ROOT@/third_party/sysroot-arm64/usr/lib/aarch64-linux-gnu', '-Wl,-rpath-link,@REPO_ROOT@/third_party/sysroot-arm64/usr/lib/aarch64-linux-gnu']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'

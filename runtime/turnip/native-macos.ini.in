@@ -1,0 +1,6 @@
+[binaries]
+python = '@REPO_ROOT@/third_party/.venv-mesa/bin/python3'
+python3 = '@REPO_ROOT@/third_party/.venv-mesa/bin/python3'
+wayland-scanner = '@REPO_ROOT@/third_party/sysroot-arm64/host-bin/wayland-scanner'
+glslangValidator = '@REPO_ROOT@/third_party/sysroot-arm64/host-bin/glslangValidator'
+bison = '@REPO_ROOT@/third_party/sysroot-arm64/host-bin/bison'
