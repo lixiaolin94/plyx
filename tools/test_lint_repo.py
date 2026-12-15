@@ -132,6 +132,11 @@ def mut_bilingual_crosslink(r: Path) -> None:
     p.write_text(p.read_text(encoding="utf-8").replace("(README-CN.md)", "(MISSING.md)"), encoding="utf-8")
 
 
+def mut_svg_text_fallback(r: Path) -> None:
+    p = r / "docs/assets/plyx-banner.svg"
+    p.write_text(p.read_text(encoding="utf-8").replace("</svg>", "<text>fallback</text></svg>"), encoding="utf-8")
+
+
 def mut_stale_preset_doc(r: Path) -> None:
     p = r / "docs/ROADMAP.md"
     p.write_text(p.read_text(encoding="utf-8") + "\nLegacy default: 1656x1536.\n", encoding="utf-8")
@@ -148,6 +153,7 @@ NEGATIVE_FIXTURES = [
     ("adb_safety_guards", mut_adb_safety),
     ("markdown_links_and_paths_valid", mut_md_links),
     ("markdown_links_and_paths_valid", mut_bilingual_crosslink),
+    ("markdown_links_and_paths_valid", mut_svg_text_fallback),
     ("script_syntax_and_py_compile", mut_script_syntax),
     ("build_apk_gates_wired", mut_build_gates),
     ("run_plyx_preset_invariants", mut_preset_invariants),

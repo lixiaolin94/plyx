@@ -623,7 +623,8 @@ def check_adb_safety_guards(root: Path, files: list[Path]) -> list[str]:
 # ---------------------------------------------------------------------------
 def check_markdown_links_and_paths_valid(root: Path, files: list[Path]) -> list[str]:
     errs: list[str] = []
-    link_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+    link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+    html_img_re = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
     dead_ref_re = re.compile(r"\b(reviews|baselines)/")
     dead_ref_exempt = {"tools/lint_repo.py", "tools/test_lint_repo.py"}
 
@@ -637,6 +638,23 @@ def check_markdown_links_and_paths_valid(root: Path, files: list[Path]) -> list[
         errs.append("README.md: missing cross-link to (README-CN.md)")
     if readme_cn.is_file() and "(README.md)" not in read_text_safe(readme_cn):
         errs.append("README-CN.md: missing cross-link to (README.md)")
+
+    for svg_rel in ("docs/assets/plyx-banner.svg", "docs/assets/plyx-lockup.svg"):
+        svg_p = root / svg_rel
+        if not svg_p.is_file():
+            errs.append(f"missing brand SVG asset: {svg_rel}")
+            continue
+        try:
+            s_root = ET.parse(svg_p).getroot()
+        except ET.ParseError as exc:
+            errs.append(f"{svg_rel}: invalid SVG XML ({exc})")
+            continue
+        has_path = any(el.tag.endswith("path") for el in s_root.iter())
+        has_text = any(el.tag.endswith("text") for el in s_root.iter())
+        if not has_path:
+            errs.append(f"{svg_rel}: missing vector <path> outlines")
+        if has_text:
+            errs.append(f"{svg_rel}: forbidden <text> element (must use pure <path> outlines)")
 
     for p in files:
         rel = rel_posix(root, p)
@@ -672,6 +690,16 @@ def check_markdown_links_and_paths_valid(root: Path, files: list[Path]) -> list[
                 resolved = (p.parent / target_path).resolve()
                 if not resolved.exists():
                     errs.append(f"{rel}:{lineno}: broken relative link -> {raw_target}")
+            for im in html_img_re.finditer(line):
+                raw_src = im.group(1).strip()
+                if raw_src.startswith(("http://", "https://", "data:", "file://")):
+                    continue
+                src_path = raw_src.split("#", 1)[0].split("?", 1)[0]
+                if not src_path:
+                    continue
+                resolved = (p.parent / src_path).resolve()
+                if not resolved.exists():
+                    errs.append(f"{rel}:{lineno}: broken HTML img src -> {raw_src}")
     return errs
 
 

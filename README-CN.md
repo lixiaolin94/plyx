@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/plyx-banner.svg" alt="PLyx — Half-Life: Alyx for PICO Space Pro" width="100%">
+</p>
+
 # PLyx (`org.plyx.runtime`)
 
 **Language / 语言**: [English](README.md) | **简体中文**
@@ -243,7 +247,7 @@ adb shell ls -la /sdcard/PLyx/game /sdcard/PLyx/game/hlvr/gameinfo.gi /sdcard/PL
 
 ### 第 4 步：安装 PLyx Release APK 并授予运行权限
 
-下载 Release 中的 **`PLyx-0.0.1-beta.1-release.apk`**（100% 开源、不含任何 Valve 专有二进制，`android:debuggable="false"`；首次启动时自动从你自己的 `/sdcard/PLyx/game/` 缓存 ARM64 引擎库）或使用本地自行编译的 `build/dist/PLyx-0.0.1-beta.1-release.apk`，在 **macOS / Windows PowerShell / Linux** 均可直接执行：
+从 **GitHub Releases**（同步记录每个发版版本的更新日志与校验值）下载 **`PLyx-0.0.1-beta.1-release.apk`**（100% 开源、不含任何 Valve 专有二进制，`android:debuggable="false"`；首次启动时自动从你自己的 `/sdcard/PLyx/game/` 缓存 ARM64 引擎库）或使用本地自行编译的 `build/dist/PLyx-0.0.1-beta.1-release.apk`，在 **macOS / Windows PowerShell / Linux** 均可直接执行：
 
 ```bash
 # 0) 确认游戏未在运行（无输出 = 安全可安装；若有 PID 输出，请先在头显中正常退出后再覆盖安装）

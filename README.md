@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/plyx-banner.svg" alt="PLyx — Half-Life: Alyx for PICO Space Pro" width="100%">
+</p>
+
 # PLyx (`org.plyx.runtime`)
 
 **Language / 语言**: **English** | [简体中文](README-CN.md)
@@ -241,7 +245,7 @@ Expected on-device layout:
 
 ### Step 4: Install PLyx Release APK & Grant Permissions
 
-Download **`PLyx-0.0.1-beta.1-release.apk`** from **GitHub Releases** (100% open-source, zero Valve binaries, `android:debuggable="false"`; stages your ARM64 libraries from `/sdcard/PLyx/game/` on first launch) or build it locally into `build/dist/PLyx-0.0.1-beta.1-release.apk`, then run (works on macOS, Windows PowerShell, and Linux):
+Download **`PLyx-0.0.1-beta.1-release.apk`** from **GitHub Releases** (which also hosts the per-version release changelog; 100% open-source, zero Valve binaries, `android:debuggable="false"`, staging your ARM64 libraries from `/sdcard/PLyx/game/` on first launch) or build it locally into `build/dist/PLyx-0.0.1-beta.1-release.apk`, then run (works on macOS, Windows PowerShell, and Linux):
 
 ```bash
 # 0) Confirm PLyx / hlvr is not currently running (empty output = safe to install)
