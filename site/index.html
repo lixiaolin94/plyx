@@ -72,8 +72,48 @@
       <h2 lang="en">Setup guide</h2><h2 lang="zh">安装指南</h2>
       <p lang="en">Use macOS, Windows or Linux for setup. Reserve 80 GB on your computer and 75 GB on your PICO Space Pro running PICO OS 6.</p>
       <p lang="zh">安装时需要 macOS、Windows 或 Linux 电脑。请在电脑上预留 80 GB，在运行 PICO OS 6 的 PICO Space Pro 上预留 75 GB。</p>
-      <a lang="en" href="https://github.com/lixiaolin94/plyx/blob/main/README.md#quick-start-macos--windows--linux">Step-by-step instructions ↗</a>
-      <a lang="zh" href="https://github.com/lixiaolin94/plyx/blob/main/README-CN.md#快速上手macos--windows--linux-全平台教程">查看完整安装步骤 ↗</a>
+      <div class="setup-links">
+        <a lang="en" href="https://github.com/lixiaolin94/plyx/blob/main/README.md#quick-start-macos--windows--linux">Step-by-step instructions ↗</a>
+        <a lang="zh" href="https://github.com/lixiaolin94/plyx/blob/main/README-CN.md#快速上手macos--windows--linux-全平台教程">查看完整安装步骤 ↗</a>
+        <button id="copy" type="button" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg>
+          <span lang="en">Copy AI prompt</span><span lang="zh">复制 AI 安装提示词</span>
+        </button>
+      </div>
+      <details id="prompt">
+        <summary><span lang="en">Preview prompt &amp; README link</span><span lang="zh">预览提示词和 README 链接</span></summary>
+        <textarea lang="en" readonly aria-label="AI setup prompt">Help me install PLyx on my PICO Space Pro (PICO OS 6) using my own Steam copy of Half-Life: Alyx. Read the project guide first:
+https://github.com/lixiaolin94/plyx/blob/main/README.md
+
+Check my computer OS, available storage, USB debugging and ADB connection first. Ask about anything you cannot verify. Follow the guide for my OS to transfer the ARM64 game files, verify the release APK against its SHA-256, install it and check that the game launches. Let me sign in to Steam myself. Ask before large downloads or overwriting files. If a step fails, stop and help me diagnose it.</textarea>
+        <textarea lang="zh" readonly aria-label="AI 安装提示词">请帮我在 PICO Space Pro（PICO OS 6）上安装 PLyx，运行我在 Steam 购买的《半衰期：爱莉克斯》。请先阅读项目安装指南：
+https://github.com/lixiaolin94/plyx/blob/main/README-CN.md
+
+先检查电脑系统、两端可用空间、USB 调试和 ADB 连接，无法确认的信息请询问我。按对应系统的步骤准备并传输 ARM64 游戏文件，校验 Release APK 的 SHA-256，安装并验证游戏能否启动。Steam 登录由我自行完成。下载大文件或覆盖已有文件前请先征得我同意。遇到错误请停下并帮我排查。</textarea>
+      </details>
+      <div id="feedback" role="status"></div>
+      <script>
+        const copy = document.querySelector('#copy')
+        const preview = document.querySelector('#prompt')
+        const feedback = document.querySelector('#feedback')
+        const chinese = document.documentElement.lang === 'zh-CN'
+        const field = preview.querySelector(chinese ? 'textarea[lang="zh"]' : 'textarea[lang="en"]')
+        let reset
+        copy.hidden = false
+        copy.onclick = async () => {
+          clearTimeout(reset)
+          try {
+            await navigator.clipboard.writeText(field.value)
+            feedback.textContent = chinese ? '已复制提示词和链接，可粘贴给 AI 助手。' : 'Copied prompt and link. Paste them into your AI assistant.'
+            reset = setTimeout(() => { feedback.textContent = '' }, 4000)
+          } catch {
+            preview.open = true
+            field.focus()
+            field.select()
+            feedback.textContent = chinese ? '无法自动复制，请手动复制上方文字。' : 'Please copy the selected text manually.'
+          }
+        }
+      </script>
     </section>
   </main>
   <footer class="wrap">

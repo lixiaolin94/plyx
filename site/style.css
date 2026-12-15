@@ -75,3 +75,18 @@ footer a { flex: none }
   .version { display: none }
   .actions a { padding: 0 6px }
 }
+.setup-links { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 24px }
+#copy:not([hidden]) {
+  display: inline-flex; align-items: center; gap: 9px; min-height: 44px;
+  padding: 0 16px; border: 1px solid #ffffff50; border-radius: 3px;
+  background: transparent; color: inherit; font: inherit; font-size: 15px; cursor: pointer;
+}
+#copy:hover { border-color: var(--accent); color: var(--accent) }
+#prompt { margin-top: 14px; font-size: 14px; color: #b7b4b0 }
+summary { width: fit-content; padding: 6px 0; cursor: pointer }
+summary:hover { color: white }
+textarea {
+  width: min(100%, 74ch); height: 15em; padding: 14px; resize: vertical;
+  font: inherit; background: #191919; border: 1px solid var(--line); color: #eee;
+}
+#feedback { min-height: 1.6em; color: var(--accent); font-size: 14px }
