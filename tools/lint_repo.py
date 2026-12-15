@@ -101,6 +101,11 @@ LEGACY_FOREIGN_TOKEN_SHA256 = {
     "bfed1896738ac85e62f02ee29f4e734eab5664ee4c08c70d839b037156890019",
 }
 
+# Lowercase SHA-256 of community-inspiration name allowed only in root README acknowledgements
+NON_README_FOREIGN_SHA256 = {
+    "16206620cc41fb37c5e8a7280b0762c056342f9fcb3a73d403f2d2b0079d003d",
+}
+
 # SHA-256 digest of personal development device serial (never stored in plaintext)
 FORBIDDEN_DEVICE_SERIAL_SHA256 = {
     "300b964fce2e5b1d33bab607bf2548afc6edf381ab795d652f3a1a50f1e9c479",
@@ -208,6 +213,13 @@ def check_no_legacy_ids_or_foreign_markers(root: Path, files: list[Path]) -> lis
                 for cand in candidates:
                     if hashlib.sha256(cand.encode("utf-8")).hexdigest() in LEGACY_FOREIGN_TOKEN_SHA256:
                         errs.append(f"{rel}:{lineno}: legacy/foreign marker {cand!r}")
+                        matched = True
+                        break
+                    if (
+                        rel not in {"README.md", "README-CN.md"}
+                        and hashlib.sha256(cand.lower().encode("utf-8")).hexdigest() in NON_README_FOREIGN_SHA256
+                    ):
+                        errs.append(f"{rel}:{lineno}: foreign project marker {cand!r} outside root README")
                         matched = True
                         break
                 if matched:
@@ -613,6 +625,18 @@ def check_markdown_links_and_paths_valid(root: Path, files: list[Path]) -> list[
     errs: list[str] = []
     link_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
     dead_ref_re = re.compile(r"\b(reviews|baselines)/")
+    dead_ref_exempt = {"tools/lint_repo.py", "tools/test_lint_repo.py"}
+
+    readme_en = root / "README.md"
+    readme_cn = root / "README-CN.md"
+    if not readme_en.is_file():
+        errs.append("missing root README.md")
+    if not readme_cn.is_file():
+        errs.append("missing root README-CN.md")
+    if readme_en.is_file() and "(README-CN.md)" not in read_text_safe(readme_en):
+        errs.append("README.md: missing cross-link to (README-CN.md)")
+    if readme_cn.is_file() and "(README.md)" not in read_text_safe(readme_cn):
+        errs.append("README-CN.md: missing cross-link to (README.md)")
 
     for p in files:
         rel = rel_posix(root, p)
@@ -621,6 +645,11 @@ def check_markdown_links_and_paths_valid(root: Path, files: list[Path]) -> list[
             for lineno, line in enumerate(txt.splitlines(), 1):
                 if dead_ref_re.search(line):
                     errs.append(f"{rel}:{lineno}: dead directory reference in .gitignore: {line.strip()}")
+            continue
+        if p.suffix.lower() in {".patch", ".sh", ".py"} and rel not in dead_ref_exempt:
+            for lineno, line in enumerate(read_text_safe(p).splitlines(), 1):
+                if dead_ref_re.search(line):
+                    errs.append(f"{rel}:{lineno}: dead reviews/ or baselines/ reference")
             continue
         if p.suffix.lower() != ".md":
             continue
@@ -774,6 +803,22 @@ def check_run_plyx_preset_invariants(root: Path, _files: list[Path]) -> list[str
         errs.append("android/host_xr/xr_session.h: default render_percent_ is not 84")
     if not re.search(r"eye_width_\s*=\s*2176\b", xh_txt) or not re.search(r"eye_height_\s*=\s*2016\b", xh_txt):
         errs.append("android/host_xr/xr_session.h: default eye dimensions are not 2176x2016")
+    if not re.search(r'sharpen_mode_\s*=\s*"off"', xh_txt):
+        errs.append('android/host_xr/xr_session.h: default sharpen_mode_ is not "off"')
+    if not re.search(r"soft_aa_mode_\s*=\s*1\b", xh_txt):
+        errs.append("android/host_xr/xr_session.h: default soft_aa_mode_ is not 1")
+    if not re.search(r"host_upscale_percent_\s*=\s*0\b", xh_txt):
+        errs.append("android/host_xr/xr_session.h: default host_upscale_percent_ is not 0")
+
+    stale_res_re = re.compile(r"1656[x×]1536")
+    doc_candidates = [root / "README.md", root / "README-CN.md"] + sorted((root / "docs").glob("*.md"))
+    for dp in doc_candidates:
+        if not dp.is_file():
+            continue
+        rel = rel_posix(root, dp)
+        for lineno, line in enumerate(read_text_safe(dp).splitlines(), 1):
+            if stale_res_re.search(line):
+                errs.append(f"{rel}:{lineno}: stale pre-Wave17 1656x1536 preset reference")
 
     try:
         env_def = _probe_run_plyx_env(run_sh, None)

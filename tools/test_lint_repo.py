@@ -121,18 +121,37 @@ def mut_tracked_artifacts(r: Path) -> None:
     (r / "runtime/turnip/turnip_verification.json").write_text('{"stale": true}\n', encoding="utf-8")
 
 
+def mut_foreign_non_readme(r: Path) -> None:
+    p = r / "docs/ARCHITECTURE.md"
+    tok = "Qua" + "lyx"
+    p.write_text(p.read_text(encoding="utf-8") + f"\nRef: {tok}\n", encoding="utf-8")
+
+
+def mut_bilingual_crosslink(r: Path) -> None:
+    p = r / "README.md"
+    p.write_text(p.read_text(encoding="utf-8").replace("(README-CN.md)", "(MISSING.md)"), encoding="utf-8")
+
+
+def mut_stale_preset_doc(r: Path) -> None:
+    p = r / "docs/ROADMAP.md"
+    p.write_text(p.read_text(encoding="utf-8") + "\nLegacy default: 1656x1536.\n", encoding="utf-8")
+
+
 NEGATIVE_FIXTURES = [
     ("no_unknown_sources_guidance", mut_unknown_sources),
     ("no_legacy_ids_or_foreign_markers", mut_legacy_ids),
+    ("no_legacy_ids_or_foreign_markers", mut_foreign_non_readme),
     ("no_personal_paths_or_device_ids", mut_personal_paths),
     ("no_git_hard_dependency", mut_git_hard_dep),
     ("manifest_gradle_buildscript_sync", mut_manifest_gradle_sync),
     ("icon_artwork_and_res_sync", mut_icon_sync),
     ("adb_safety_guards", mut_adb_safety),
     ("markdown_links_and_paths_valid", mut_md_links),
+    ("markdown_links_and_paths_valid", mut_bilingual_crosslink),
     ("script_syntax_and_py_compile", mut_script_syntax),
     ("build_apk_gates_wired", mut_build_gates),
     ("run_plyx_preset_invariants", mut_preset_invariants),
+    ("run_plyx_preset_invariants", mut_stale_preset_doc),
     ("no_tracked_build_or_json_artifacts", mut_tracked_artifacts),
 ]
 
@@ -151,14 +170,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="plyx_lint_test_") as td:
         base_copy = Path(td) / "base"
         copy_clean_tree(REPO_ROOT, base_copy)
-        for rule_id, mutator in NEGATIVE_FIXTURES:
-            fix_dir = Path(td) / f"fix_{rule_id}"
+        for idx, (rule_id, mutator) in enumerate(NEGATIVE_FIXTURES, 1):
+            fix_dir = Path(td) / f"fix_{idx:02d}_{rule_id}"
             shutil.copytree(base_copy, fix_dir)
             mutator(fix_dir)
             rc, rep = run_linter(fix_dir)
             ok = (rc == 1) and (rule_id in rep["failed_rules"])
             tag = "CAUGHT" if ok else "MISSED"
-            print(f"  [{tag}] {rule_id} (rc={rc}, failed_rules={rep['failed_rules']})")
+            print(f"  [{tag}] {rule_id} ({mutator.__name__}, rc={rc}, failed_rules={rep['failed_rules']})")
             if ok:
                 caught += 1
 
@@ -167,7 +186,7 @@ def main() -> int:
         print("FAIL: Not all negative fixtures were caught!", file=sys.stderr)
         return 1
 
-    print("DUAL-STATE PROOF PASS: 12/12 clean + 12/12 negative fixtures caught!")
+    print(f"DUAL-STATE PROOF PASS: {rep1['passed_rules']}/{rep1['total_rules']} clean + {caught}/{len(NEGATIVE_FIXTURES)} negative fixtures caught!")
     return 0
 
 
