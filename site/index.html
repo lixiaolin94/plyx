@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PLyx — Half-Life: Alyx for PICO Space Pro</title>
+  <meta name="description" content="An open-source ARM64 runtime for playing your Steam copy of Half-Life: Alyx directly on PICO Space Pro.">
+  <meta property="og:title" content="PLyx — Half-Life: Alyx for PICO Space Pro">
+  <meta property="og:description" content="Play directly on the headset without PC VR streaming. Get the runtime and setup guide.">
+  <meta property="og:image" content="https://lixiaolin94.github.io/plyx/skyline.webp">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    const lang = new URLSearchParams(location.search).get('lang') || navigator.language
+    if (lang.startsWith('zh')) document.documentElement.lang = 'zh-CN'
+  </script>
+</head>
+<body>
+  <header class="wrap">
+    <img src="mark.svg" width="30" height="30" alt="">
+    <strong>PLyx</strong>
+    <a class="version" href="https://github.com/lixiaolin94/plyx/releases">v@VERSION@</a>
+    <nav>
+      <a lang="en" href="?lang=zh" hreflang="zh-CN">简体中文</a>
+      <a lang="zh" href="?lang=en" hreflang="en">English</a>
+      <a href="https://github.com/lixiaolin94/plyx">GitHub
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <h1><img src="plyx-lockup.svg" alt="PLyx — Half-Life: Alyx for PICO Space Pro"></h1>
+        <p lang="en">Play Half-Life: Alyx directly on PICO Space Pro.<br>No PC streaming required.</p>
+        <p lang="zh">在 PICO Space Pro 上原生运行《半衰期：爱莉克斯》，无需电脑串流。</p>
+        <div class="actions">
+          <a class="primary" href="https://github.com/lixiaolin94/plyx/releases">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v13m-6-6 6 6 6-6M3 15v6h18v-6"/></svg>
+            <span lang="en">Get APK</span><span lang="zh">下载 APK</span>
+          </a>
+          <a href="#setup">
+            <span lang="en">Setup guide</span><span lang="zh">安装指南</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+          </a>
+        </div>
+        <small lang="en">PICO Space Pro only · Steam copy required</small>
+        <small lang="zh">仅支持 PICO Space Pro · 需自备 Steam 正版游戏</small>
+      </div>
+    </section>
+    <section class="features wrap">
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 16Q16-4 30 16 16 36 2 16Z"/><circle cx="16" cy="16" r="5"/></svg>
+        <h2 lang="en">Eye-tracked rendering</h2><h2 lang="zh">眼动注视点渲染</h2>
+        <p lang="en">Focuses detail where you look, at up to 2176&nbsp;×&nbsp;2016 per eye.</p>
+        <p lang="zh">随视线移动集中渲染细节，单眼分辨率最高可达 2176&nbsp;×&nbsp;2016。</p>
+      </article>
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
+        <h2 lang="en">4K textures</h2><h2 lang="zh">4K 纹理</h2>
+        <p lang="en">Loads textures in the background with 16× anisotropic filtering for sharper surfaces.</p>
+        <p lang="zh">后台异步加载纹理，配合 16 倍各向异性过滤，斜看地面也清晰。</p>
+      </article>
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 28 7v8q0 9-12 15Q4 24 4 15V7ZM10 15l4 4 8-8"/></svg>
+        <h2 lang="en">Persistent saves</h2><h2 lang="zh">独立存档</h2>
+        <p lang="en">Your saves stay on the headset when you update or uninstall PLyx.</p>
+        <p lang="zh">存档独立保存在头显中，升级或卸载 PLyx 后仍可保留进度。</p>
+      </article>
+    </section>
+    <section class="wrap" id="setup">
+      <h2 lang="en">Setup guide</h2><h2 lang="zh">安装指南</h2>
+      <p lang="en">Use macOS, Windows or Linux for setup. Reserve 80 GB on your computer and 75 GB on your PICO Space Pro running PICO OS 6.</p>
+      <p lang="zh">安装时需要 macOS、Windows 或 Linux 电脑。请在电脑上预留 80 GB，在运行 PICO OS 6 的 PICO Space Pro 上预留 75 GB。</p>
+      <a lang="en" href="https://github.com/lixiaolin94/plyx/blob/main/README.md#quick-start-macos--windows--linux">Step-by-step instructions ↗</a>
+      <a lang="zh" href="https://github.com/lixiaolin94/plyx/blob/main/README-CN.md#快速上手macos--windows--linux-全平台教程">查看完整安装步骤 ↗</a>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span lang="en">Independent open-source ARM64 runtime. No game files included. Unaffiliated with Valve or PICO.</span>
+    <span lang="zh">社区独立开发的开源 ARM64 运行时，不含游戏文件，与 Valve 或 PICO 无关联。</span>
+    <a href="https://github.com/lixiaolin94/plyx/blob/main/THIRD_PARTY_NOTICES.md">MIT + OSS ↗</a>
+  </footer>
+</body>
+</html>

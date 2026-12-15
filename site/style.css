@@ -1,0 +1,77 @@
+* { box-sizing: border-box }
+:root { color-scheme: dark; --accent: #ff7841; --line: #ffffff26 }
+html[lang="en"] [lang="zh"], html[lang="zh-CN"] [lang="en"] { display: none }
+body { margin: 0; background: #101010; color: #f2efea; font: 16px/1.55 "Helvetica Neue", Arial, sans-serif }
+.wrap { width: min(86%, 1360px); margin: auto }
+a { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; color: inherit; transition: background .2s, color .2s }
+a:hover, #setup a { color: var(--accent) }
+svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.7 }
+header, nav, footer, .actions { display: flex; align-items: center }
+header { position: absolute; inset: 0 0 auto; height: 82px; border-bottom: 1px solid var(--line); z-index: 1 }
+strong { font-size: 21px; letter-spacing: .02em; margin-left: 9px }
+.version { font: 12px monospace; color: #c1bbb4; border-left: 1px solid #ffffff47; padding-left: 17px; margin-left: 17px }
+nav { margin-left: auto; gap: 28px; font-size: 14px; font-weight: 500 }
+nav a { min-height: 44px }
+.hero {
+  display: flex;
+  min-height: clamp(640px, max(46vw, 76svh), 940px);
+  padding: 102px 0 60px;
+  background: linear-gradient(#090909ba, transparent 23%, transparent 78%, #101010),
+    linear-gradient(90deg, #090909a6, #09090980 35%, transparent 57%),
+    url(skyline.webp) 47% center / cover;
+}
+h1 { margin: 0; width: min(31vw, 460px); aspect-ratio: 373/195; overflow: hidden }
+h1 img { display: block; width: 182.31%; transform: translate(-22.59%,-14.8%) }
+p { margin: 0; color: #b7b4b0; text-wrap: pretty }
+.hero p { font-size: clamp(17px,1.38vw,22px); color: #e3dfdb; margin: 26px 0 30px; max-width: 38vw; text-shadow: 0 1px 5px #111 }
+.hero p[lang=zh] { max-width: 22em }
+.actions { gap: 14px }
+.actions a { height: 50px; padding: 0 24px; font-size: 15px; font-weight: 600; border-radius: 3px; justify-content: center }
+.primary { background: var(--accent); color: #160f0c }
+.primary:hover { background: #ff9367; color: #111 }
+.actions a + a { background: #14141480; border: 1px solid #ffffff63 }
+.actions a + a:hover { background: #333 }
+small { display: block; margin-top: 18px; color: #bfb9b2; font-size: 13px }
+.features { display: grid; grid-template-columns: repeat(3,1fr); padding: 44px 0 54px; border-block: 1px solid var(--line) }
+article { padding-right: 12% }
+article + article { border-left: 1px solid var(--line); padding-left: 12% }
+article:last-child { padding-right: 0 }
+article svg { width: 32px; color: var(--accent); stroke-width: 1.55 }
+h2 { margin: 12px 0 8px; font-size: 21px; font-weight: 500; letter-spacing: -.015em }
+article p { max-width: 38ch; font-size: 15px }
+#setup { padding: 55px 0 }
+#setup h2 { margin-top: 0; font-size: 32px }
+#setup p { max-width: 64ch; margin-bottom: 18px }
+#setup a:hover { text-decoration: underline }
+footer { border-top: 1px solid var(--line); padding: 26px 0; color: #aaa6a1; font-size: 13px; justify-content: space-between; gap: 22px }
+footer a { flex: none }
+@media (max-width: 1080px) {
+  .hero { background-position: center, center, 33% center; box-shadow: inset 30vw 0 20vw -10vw #09090980 }
+  .hero p, .hero p[lang=zh] { max-width: 43vw }
+  h1 { width: 36vw }
+}
+@media (max-width: 800px) {
+  header { height: 64px }
+  nav { gap: 15px; font-size: 13px }
+  .version { padding-left: 9px; margin-left: 9px; font-size: 10px }
+  header img { width: 23px }
+  strong { margin-left: 5px; font-size: 17px }
+  .hero {
+    padding: clamp(270px,69vw,400px) 0 40px;
+    background: linear-gradient(#000c, transparent 18%, transparent 47%, #101010 98%) top / 100% clamp(360px,90vw,530px) no-repeat,
+      url(skyline.webp) 94% top / auto clamp(360px,90vw,530px) no-repeat;
+  }
+  h1 { width: min(68vw, 330px) }
+  .hero p, .hero p[lang=zh] { max-width: 25em; margin: 18px 0 24px }
+  .actions a { padding: 0 14px; flex: 1; max-width: 180px; font-size: 14px }
+  .features { grid-template-columns: 1fr; padding: 15px 0 }
+  .features article { border: 0; padding: 18px 0 18px 48px; position: relative }
+  article svg { position: absolute; left: 0; width: 27px }
+  h2 { margin-top: 0; font-size: 19px }
+  article p { max-width: none }
+  footer { align-items: start; flex-direction: column }
+}
+@media (max-width: 370px) {
+  .version { display: none }
+  .actions a { padding: 0 6px }
+}
