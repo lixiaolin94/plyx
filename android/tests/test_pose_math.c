@@ -43,11 +43,14 @@ static void test_shm_abi_offsets(void) {
     assert(offsetof(pico_xr_shm_t, host_frame_seq32) == 64);
     assert(offsetof(pico_xr_shm_t, audio) == 24560);
     assert(offsetof(pico_xr_shm_t, late_pose) == 57408);
+    assert(sizeof(pico_frame_state_t) == 2768);
+    assert(offsetof(pico_frame_state_t, last_gpu_us) ==
+           offsetof(pico_frame_state_t, refresh_rate_hz_x100) + 4);
     assert(sizeof(pico_late_pose_snapshot_t) == 352);
     assert(sizeof(pico_xr_shm_t) == 57760);
     assert(PICO_GUEST_FLAG_LOADING == 1u);
-    printf("  [PASS] shm v2 ABI offsets (recenter_seq=24, guest_flags=28, host_frame_seq32=64, audio=24560, late_pose=57408, size=%zu)\n",
-           sizeof(pico_xr_shm_t));
+    printf("  [PASS] shm v2 ABI offsets (recenter_seq=24, guest_flags=28, host_frame_seq32=64, audio=24560, late_pose=57408, last_gpu_us=%zu, size=%zu)\n",
+           offsetof(pico_frame_state_t, last_gpu_us), sizeof(pico_xr_shm_t));
 }
 
 /* Opus M2: tracking loss + 500 ms gap + reconnect at +0.2 m must produce 0.0 m/s spike */
@@ -374,6 +377,165 @@ static void test_l1_aim_lever_arm_velocity(void) {
            v_aim.x, v_aim.y, v_aim.z);
 }
 
+/* XR-3: Finite diopter vergence shifts Left eye nasal-right (+ndc_x) and Right eye
+ * nasal-left (-ndc_x) symmetrically without ever diverging for negative inputs. */
+static void test_xr3_gaze_vergence_convergence(void) {
+    pico_pose_t gaze;
+    memset(&gaze, 0, sizeof(gaze));
+    gaze.orientation = (pico_quat_t){0.0f, 0.0f, 0.0f, 1.0f};
+    gaze.flags = PICO_POSE_ORIENTATION_VALID;
+    pico_fov_t sym = {-0.829f, 0.829f, 0.750f, -0.750f}; /* tan ~ +-1.0913 */
+
+    float lx0 = 0.0f, ly0 = 0.0f, rx0 = 0.0f, ry0 = 0.0f;
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, -0.032f, 0.0f, &lx0, &ly0) == 1);
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, +0.032f, 0.0f, &rx0, &ry0) == 1);
+    assert(approx(lx0, 0.0f, 1e-6f) && approx(rx0, 0.0f, 1e-6f));
+
+    /* Near target at 0.5m (D = 2.0): L shifts nasal (+X), R shifts nasal (-X) */
+    float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, -0.032f, 2.0f, &lx, &ly) == 1);
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, +0.032f, 2.0f, &rx, &ry) == 1);
+    assert(lx > 0.05f && lx < 0.07f);
+    assert(approx(rx, -lx, 1e-5f));
+    assert(approx(ly, 0.0f, 1e-6f) && approx(ry, 0.0f, 1e-6f));
+
+    /* Negative diopters must clamp to 0 (never diverge!) */
+    float lneg = 0.0f, rneg = 0.0f;
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, -0.032f, -5.0f, &lneg, &ly) == 1);
+    assert(pico_project_gaze_to_eye_ndc_vergence(&gaze, &sym, +0.032f, -5.0f, &rneg, &ry) == 1);
+    assert(approx(lneg, 0.0f, 1e-6f) && approx(rneg, 0.0f, 1e-6f));
+    printf("  [PASS] XR-3 diopter vergence gaze parallax exact (D=2.0 -> L=+%.4f R=%.4f)\n", lx, rx);
+}
+
+static void project_world_dir_to_uv(const pico_view_t *view, pico_vec3_t world_dir,
+                                    float *out_u, float *out_v) {
+    pico_vec3_t eye_ray = pico_quat_rotate(pico_quat_conj(pico_quat_normalize(view->pose.orientation)),
+                                           world_dir);
+    assert(eye_ray.z < -1e-4f);
+    float px = eye_ray.x / (-eye_ray.z);
+    float py = eye_ray.y / (-eye_ray.z);
+    float tl = tanf(view->fov.angle_left);
+    float tr = tanf(view->fov.angle_right);
+    float tu = tanf(view->fov.angle_up);
+    float td = tanf(view->fov.angle_down);
+    *out_u = (px - tl) / (tr - tl);
+    *out_v = (tu - py) / (tu - td);
+}
+
+static void apply_homography(const float H[9], float u, float v, float *out_u, float *out_v) {
+    float x = H[0] * u + H[1] * v + H[2];
+    float y = H[3] * u + H[4] * v + H[5];
+    float w = H[6] * u + H[7] * v + H[8];
+    assert(fabsf(w) > 1e-5f);
+    *out_u = x / w;
+    *out_v = y / w;
+}
+
+/* Wave 14: Exact 3x3 OpenXR rotational homography for VR-TAA */
+static void test_w14_eye_reproj_homography(void) {
+    const float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+    const uint32_t kTracked = PICO_POSE_ORIENTATION_VALID | PICO_POSE_POSITION_VALID |
+                              PICO_POSE_ORIENTATION_TRACKED | PICO_POSE_POSITION_TRACKED;
+
+    /* Asymmetric stereo left-eye FOV (wider temporal/left than nasal/right) */
+    pico_fov_t asym_fov = {-0.92f, 0.78f, 0.84f, -0.88f};
+
+    pico_view_t v_prev;
+    memset(&v_prev, 0, sizeof(v_prev));
+    v_prev.pose.orientation = (pico_quat_t){0.0f, 0.0f, 0.0f, 1.0f};
+    v_prev.pose.position = (pico_vec3_t){-0.032f, 1.65f, 0.0f};
+    v_prev.pose.flags = kTracked;
+    v_prev.fov = asym_fov;
+
+    /* Case 1: Identity view -> exact 3x3 identity (<1e-6) and full base_alpha */
+    float H[9];
+    float alpha = pico_compute_eye_reproj_homography(&v_prev, &v_prev, 0.34f, H);
+    assert(approx(alpha, 0.34f, 1e-6f));
+    const float kId[9] = {1,0,0, 0,1,0, 0,0,1};
+    for (int i = 0; i < 9; ++i) {
+        assert(approx(H[i], kId[i], 1e-6f));
+    }
+
+    /* Case 2: Pure +0.18 deg yaw */
+    pico_view_t v_yaw = v_prev;
+    v_yaw.pose.orientation = quat_from_axis_angle((pico_vec3_t){0.0f, 1.0f, 0.0f}, 0.18f * kDeg2Rad);
+    alpha = pico_compute_eye_reproj_homography(&v_prev, &v_yaw, 0.34f, H);
+    assert(approx(alpha, 0.34f, 1e-6f));
+    {
+        pico_vec3_t wdir = {0.0f, 0.0f, -1.0f};
+        float u_c, v_c, u_p_gt, v_p_gt, u_p, v_p;
+        project_world_dir_to_uv(&v_yaw, wdir, &u_c, &v_c);
+        project_world_dir_to_uv(&v_prev, wdir, &u_p_gt, &v_p_gt);
+        apply_homography(H, u_c, v_c, &u_p, &v_p);
+        assert(approx(u_p, u_p_gt, 1e-5f) && approx(v_p, v_p_gt, 1e-5f));
+    }
+
+    /* Case 3: Pure -0.14 deg pitch */
+    pico_view_t v_pitch = v_prev;
+    v_pitch.pose.orientation = quat_from_axis_angle((pico_vec3_t){1.0f, 0.0f, 0.0f}, -0.14f * kDeg2Rad);
+    alpha = pico_compute_eye_reproj_homography(&v_prev, &v_pitch, 0.34f, H);
+    assert(approx(alpha, 0.34f, 1e-6f));
+    {
+        pico_vec3_t wdir = {0.15f, -0.20f, -1.0f};
+        float u_c, v_c, u_p_gt, v_p_gt, u_p, v_p;
+        project_world_dir_to_uv(&v_pitch, wdir, &u_c, &v_c);
+        project_world_dir_to_uv(&v_prev, wdir, &u_p_gt, &v_p_gt);
+        apply_homography(H, u_c, v_c, &u_p, &v_p);
+        assert(approx(u_p, u_p_gt, 1e-5f) && approx(v_p, v_p_gt, 1e-5f));
+    }
+
+    /* Case 4: Combined 3-axis rotation with asymmetric stereo FOV across 5 world points */
+    pico_view_t v_base = v_prev;
+    v_base.pose.orientation = pico_quat_normalize(pico_quat_mul(
+        quat_from_axis_angle((pico_vec3_t){0.0f, 1.0f, 0.0f}, 37.0f * kDeg2Rad),
+        quat_from_axis_angle((pico_vec3_t){1.0f, 0.0f, 0.0f}, -12.0f * kDeg2Rad)));
+    pico_quat_t dq = pico_quat_normalize(pico_quat_mul(
+        quat_from_axis_angle((pico_vec3_t){0.0f, 1.0f, 0.0f}, 0.35f * kDeg2Rad),
+        pico_quat_mul(
+            quat_from_axis_angle((pico_vec3_t){1.0f, 0.0f, 0.0f}, -0.28f * kDeg2Rad),
+            quat_from_axis_angle((pico_vec3_t){0.0f, 0.0f, 1.0f}, 0.22f * kDeg2Rad))));
+    pico_view_t v_curr = v_base;
+    v_curr.pose.orientation = pico_quat_normalize(pico_quat_mul(dq, v_base.pose.orientation));
+    alpha = pico_compute_eye_reproj_homography(&v_base, &v_curr, 0.34f, H);
+    assert(alpha > 0.30f && alpha <= 0.34f + 1e-6f);
+
+    const pico_vec3_t local_pts[5] = {
+        { 0.00f,  0.00f, -1.0f},
+        {-0.45f,  0.38f, -1.0f},
+        { 0.42f,  0.35f, -1.0f},
+        {-0.48f, -0.40f, -1.0f},
+        { 0.38f, -0.42f, -1.0f},
+    };
+    float max_uv_err = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        pico_vec3_t world_dir = pico_quat_rotate(v_base.pose.orientation, local_pts[i]);
+        float u_c, v_c, u_p_gt, v_p_gt, u_p, v_p;
+        project_world_dir_to_uv(&v_curr, world_dir, &u_c, &v_c);
+        project_world_dir_to_uv(&v_base, world_dir, &u_p_gt, &v_p_gt);
+        apply_homography(H, u_c, v_c, &u_p, &v_p);
+        float err = fmaxf(fabsf(u_p - u_p_gt), fabsf(v_p - v_p_gt));
+        if (err > max_uv_err) max_uv_err = err;
+        assert(err < 1e-5f);
+    }
+
+    /* Case 5: 5 cm translation snap -> alpha == 0.0f */
+    pico_view_t v_snap = v_base;
+    v_snap.pose.position.x += 0.05f;
+    float alpha_snap = pico_compute_eye_reproj_homography(&v_base, &v_snap, 0.34f, H);
+    assert(approx(alpha_snap, 0.0f, 1e-6f));
+
+    /* Case 6: > 8 deg rotation snap -> alpha == 0.0f */
+    pico_view_t v_rot_snap = v_base;
+    v_rot_snap.pose.orientation = pico_quat_normalize(pico_quat_mul(
+        quat_from_axis_angle((pico_vec3_t){0.0f, 1.0f, 0.0f}, 9.5f * kDeg2Rad),
+        v_base.pose.orientation));
+    float alpha_rot_snap = pico_compute_eye_reproj_homography(&v_base, &v_rot_snap, 0.34f, H);
+    assert(approx(alpha_rot_snap, 0.0f, 1e-6f));
+
+    printf("  [PASS] W14 3x3 eye reproj homography exact (5-pt max_uv_err=%.2e, 5cm/9.5deg snaps -> alpha=0)\n",
+           max_uv_err);
+}
+
 int main(void) {
     printf("Running android/tests/test_pose_math...\n");
     test_shm_abi_offsets();
@@ -382,6 +544,8 @@ int main(void) {
     test_recenter_floor_and_roundtrip();
     test_nm1_15cm_snap_zeroes_3_frames();
     test_l1_aim_lever_arm_velocity();
+    test_xr3_gaze_vergence_convergence();
+    test_w14_eye_reproj_homography();
     printf("ALL POSE MATH TESTS PASSED!\n");
     return 0;
 }

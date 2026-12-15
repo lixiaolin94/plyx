@@ -378,10 +378,12 @@ pico_pose_t pico_pose_predict(const pico_pose_t *base, float dt_sec) {
     return out;
 }
 
-int pico_project_gaze_to_eye_ndc(const pico_pose_t *gaze_view_space,
-                                 const pico_fov_t *eye_fov,
-                                 float *out_ndc_x,
-                                 float *out_ndc_y) {
+int pico_project_gaze_to_eye_ndc_vergence(const pico_pose_t *gaze_view_space,
+                                          const pico_fov_t *eye_fov,
+                                          float eye_offset_x_m,
+                                          float vergence_diopters,
+                                          float *out_ndc_x,
+                                          float *out_ndc_y) {
     if (!gaze_view_space || !eye_fov || !out_ndc_x || !out_ndc_y) return 0;
     if (!(gaze_view_space->flags & PICO_POSE_ORIENTATION_VALID)) {
         *out_ndc_x = 0.0f;
@@ -399,7 +401,9 @@ int pico_project_gaze_to_eye_ndc(const pico_pose_t *gaze_view_space,
         return 0;
     }
 
-    float px = dir.x / (-dir.z);
+    float d_clamp = clampf_local(vergence_diopters, 0.0f, 3.33f);
+    float rel_x = dir.x - eye_offset_x_m * d_clamp;
+    float px = rel_x / (-dir.z);
     float py = dir.y / (-dir.z);
 
     float tan_l = tanf(eye_fov->angle_left);
@@ -421,6 +425,14 @@ int pico_project_gaze_to_eye_ndc(const pico_pose_t *gaze_view_space,
     *out_ndc_x = clampf_local(ndc_x, -1.0f, 1.0f);
     *out_ndc_y = clampf_local(ndc_y, -1.0f, 1.0f);
     return 1;
+}
+
+int pico_project_gaze_to_eye_ndc(const pico_pose_t *gaze_view_space,
+                                 const pico_fov_t *eye_fov,
+                                 float *out_ndc_x,
+                                 float *out_ndc_y) {
+    return pico_project_gaze_to_eye_ndc_vergence(gaze_view_space, eye_fov, 0.0f, 0.0f,
+                                                 out_ndc_x, out_ndc_y);
 }
 
 float pico_wrap_angle_pi(float rad) {
@@ -515,4 +527,180 @@ pico_pose_t pico_recenter_unapply_pose(const pico_recenter_xform_t *xf,
     out.linear_velocity = rotate_vec_y(recentered_pose->linear_velocity, c, s);
     out.angular_velocity = rotate_vec_y(recentered_pose->angular_velocity, c, s);
     return out;
+}
+
+static void quat_to_rot3x3_d(double x, double y, double z, double w, double R[3][3]) {
+    double n2 = x * x + y * y + z * z + w * w;
+    if (n2 < 1e-24) {
+        x = 0.0; y = 0.0; z = 0.0; w = 1.0;
+    } else {
+        double inv = 1.0 / sqrt(n2);
+        x *= inv; y *= inv; z *= inv; w *= inv;
+    }
+    double xx = x * x, yy = y * y, zz = z * z;
+    double xy = x * y, xz = x * z, yz = y * z;
+    double wx = w * x, wy = w * y, wz = w * z;
+
+    R[0][0] = 1.0 - 2.0 * (yy + zz);
+    R[0][1] = 2.0 * (xy - wz);
+    R[0][2] = 2.0 * (xz + wy);
+
+    R[1][0] = 2.0 * (xy + wz);
+    R[1][1] = 1.0 - 2.0 * (xx + zz);
+    R[1][2] = 2.0 * (yz - wx);
+
+    R[2][0] = 2.0 * (xz - wy);
+    R[2][1] = 2.0 * (yz + wx);
+    R[2][2] = 1.0 - 2.0 * (xx + yy);
+}
+
+static double clampd_local(double v, double lo, double hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+float pico_compute_eye_reproj_homography(const pico_view_t *prev_view,
+                                         const pico_view_t *curr_view,
+                                         float base_alpha,
+                                         float out_h[9]) {
+    if (out_h) {
+        out_h[0] = 1.0f; out_h[1] = 0.0f; out_h[2] = 0.0f;
+        out_h[3] = 0.0f; out_h[4] = 1.0f; out_h[5] = 0.0f;
+        out_h[6] = 0.0f; out_h[7] = 0.0f; out_h[8] = 1.0f;
+    }
+    if (!prev_view || !curr_view || !out_h) return 0.0f;
+    if (!isfinite(base_alpha) || base_alpha <= 0.0f) return 0.0f;
+
+    const uint32_t kOriValid = PICO_POSE_ORIENTATION_VALID;
+    if ((prev_view->pose.flags & kOriValid) != kOriValid ||
+        (curr_view->pose.flags & kOriValid) != kOriValid) {
+        return 0.0f;
+    }
+
+    const double al_p = prev_view->fov.angle_left;
+    const double ar_p = prev_view->fov.angle_right;
+    const double au_p = prev_view->fov.angle_up;
+    const double ad_p = prev_view->fov.angle_down;
+    const double al_c = curr_view->fov.angle_left;
+    const double ar_c = curr_view->fov.angle_right;
+    const double au_c = curr_view->fov.angle_up;
+    const double ad_c = curr_view->fov.angle_down;
+
+    if (!isfinite(al_p) || !isfinite(ar_p) || !isfinite(au_p) || !isfinite(ad_p) ||
+        !isfinite(al_c) || !isfinite(ar_c) || !isfinite(au_c) || !isfinite(ad_c)) {
+        return 0.0f;
+    }
+    const double kMaxAngle = 1.55; /* < 88.8 deg prevents tan() blow-up */
+    if (fabs(al_p) >= kMaxAngle || fabs(ar_p) >= kMaxAngle ||
+        fabs(au_p) >= kMaxAngle || fabs(ad_p) >= kMaxAngle ||
+        fabs(al_c) >= kMaxAngle || fabs(ar_c) >= kMaxAngle ||
+        fabs(au_c) >= kMaxAngle || fabs(ad_c) >= kMaxAngle) {
+        return 0.0f;
+    }
+
+    const double tan_lp = tan(al_p), tan_rp = tan(ar_p), tan_up = tan(au_p), tan_dp = tan(ad_p);
+    const double tan_lc = tan(al_c), tan_rc = tan(ar_c), tan_uc = tan(au_c), tan_dc = tan(ad_c);
+    const double dx_p = tan_rp - tan_lp;
+    const double dy_p = tan_up - tan_dp;
+    const double dx_c = tan_rc - tan_lc;
+    const double dy_c = tan_uc - tan_dc;
+    if (dx_p < 1e-5 || dy_p < 1e-5 || dx_c < 1e-5 || dy_c < 1e-5) {
+        return 0.0f;
+    }
+
+    double pqx = prev_view->pose.orientation.x;
+    double pqy = prev_view->pose.orientation.y;
+    double pqz = prev_view->pose.orientation.z;
+    double pqw = prev_view->pose.orientation.w;
+    double cqx = curr_view->pose.orientation.x;
+    double cqy = curr_view->pose.orientation.y;
+    double cqz = curr_view->pose.orientation.z;
+    double cqw = curr_view->pose.orientation.w;
+    double pn2 = pqx * pqx + pqy * pqy + pqz * pqz + pqw * pqw;
+    double cn2 = cqx * cqx + cqy * cqy + cqz * cqz + cqw * cqw;
+    if (!isfinite(pn2) || !isfinite(cn2) || pn2 < 1e-12 || cn2 < 1e-12) {
+        return 0.0f;
+    }
+    double pinv = 1.0 / sqrt(pn2);
+    double cinv = 1.0 / sqrt(cn2);
+    pqx *= pinv; pqy *= pinv; pqz *= pinv; pqw *= pinv;
+    cqx *= cinv; cqy *= cinv; cqz *= cinv; cqw *= cinv;
+
+    double abs_dot = fabs(pqx * cqx + pqy * cqy + pqz * cqz + pqw * cqw);
+    abs_dot = clampd_local(abs_dot, 0.0, 1.0);
+    const double kRad2Deg = 57.2957795130823208768;
+    double dtheta_deg = 2.0 * acos(abs_dot) * kRad2Deg;
+
+    double dp_m = 0.0;
+    if ((prev_view->pose.flags & PICO_POSE_POSITION_VALID) &&
+        (curr_view->pose.flags & PICO_POSE_POSITION_VALID)) {
+        double dpx = (double)curr_view->pose.position.x - (double)prev_view->pose.position.x;
+        double dpy = (double)curr_view->pose.position.y - (double)prev_view->pose.position.y;
+        double dpz = (double)curr_view->pose.position.z - (double)prev_view->pose.position.z;
+        double dp2 = dpx * dpx + dpy * dpy + dpz * dpz;
+        if (!isfinite(dp2)) return 0.0f;
+        dp_m = sqrt(dp2);
+    }
+
+    if (dtheta_deg > 8.0 || dp_m > 0.025) {
+        return 0.0f;
+    }
+
+    double R_prev[3][3], R_curr[3][3], M[3][3];
+    quat_to_rot3x3_d(pqx, pqy, pqz, pqw, R_prev);
+    quat_to_rot3x3_d(cqx, cqy, cqz, cqw, R_curr);
+
+    /* M = R_prev^T * R_curr */
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            M[i][j] = R_prev[0][i] * R_curr[0][j] +
+                      R_prev[1][i] * R_curr[1][j] +
+                      R_prev[2][i] * R_curr[2][j];
+        }
+    }
+
+    /* K_curr maps [u, v, 1]^T -> [tan_lc + u*dx_c, tan_uc - v*dy_c, -1]^T */
+    double K_curr[3][3] = {
+        { dx_c,   0.0,   tan_lc },
+        {  0.0, -dy_c,   tan_uc },
+        {  0.0,   0.0,    -1.0  }
+    };
+
+    /* K_prev_inv maps [Xp, Yp, Zp]^T -> [u_prev*w, v_prev*w, w]^T with w = -Zp */
+    double K_prev_inv[3][3] = {
+        { 1.0 / dx_p,        0.0,    tan_lp / dx_p },
+        {        0.0, -1.0 / dy_p,  -tan_up / dy_p },
+        {        0.0,        0.0,            -1.0  }
+    };
+
+    double MK[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            MK[i][j] = M[i][0] * K_curr[0][j] +
+                       M[i][1] * K_curr[1][j] +
+                       M[i][2] * K_curr[2][j];
+        }
+    }
+
+    double H[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            H[i][j] = K_prev_inv[i][0] * MK[0][j] +
+                      K_prev_inv[i][1] * MK[1][j] +
+                      K_prev_inv[i][2] * MK[2][j];
+            if (!isfinite(H[i][j])) return 0.0f;
+        }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out_h[i * 3 + j] = (float)H[i][j];
+        }
+    }
+
+    double rot_att = (dtheta_deg <= 0.8) ? 1.0 : clampd_local(1.0 - (dtheta_deg - 0.8) / (8.0 - 0.8), 0.0, 1.0);
+    double pos_att = (dp_m <= 0.002) ? 1.0 : clampd_local(1.0 - (dp_m - 0.002) / (0.025 - 0.002), 0.0, 1.0);
+    double eff = clampd_local((double)base_alpha, 0.0, 0.75) * rot_att * pos_att;
+    return (float)eff;
 }

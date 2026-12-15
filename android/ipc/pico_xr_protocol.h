@@ -186,7 +186,7 @@ typedef struct pico_frame_state {
     uint32_t         eye_width;
     uint32_t         eye_height;
     uint32_t         refresh_rate_hz_x100;     /* e.g. 7200 */
-    uint32_t         _pad0;
+    uint32_t         last_gpu_us;              /* Last completed Guest+Host GPU frame duration in us (0 = unavailable) */
     pico_pose_t      hmd_pose;
     pico_view_t      views[PICO_EYE_COUNT];
     pico_eye_gaze_t  gaze;
@@ -298,6 +298,9 @@ typedef struct pico_ipc_ctrl_msg {
 
 #ifdef __cplusplus
 static_assert(sizeof(pico_ipc_ctrl_msg_t) == 32, "pico_ipc_ctrl_msg_t must be 32 bytes");
+static_assert(sizeof(pico_frame_state_t) == 2768, "pico_frame_state_t must be 2768 bytes");
+static_assert(offsetof(pico_frame_state_t, last_gpu_us) == offsetof(pico_frame_state_t, refresh_rate_hz_x100) + 4,
+              "last_gpu_us must occupy former _pad0 slot");
 static_assert(sizeof(pico_late_pose_snapshot_t) == 352, "pico_late_pose_snapshot_t must be 352 bytes");
 static_assert(offsetof(pico_xr_shm_t, recenter_seq) == 24, "recenter_seq must be at offset 24");
 static_assert(offsetof(pico_xr_shm_t, guest_flags) == 28, "guest_flags must be at offset 28");
@@ -309,6 +312,9 @@ static_assert((PICO_RING_SLOTS & (PICO_RING_SLOTS - 1)) == 0, "PICO_RING_SLOTS p
 static_assert((PICO_AUDIO_RING_FRAMES & (PICO_AUDIO_RING_FRAMES - 1)) == 0, "PICO_AUDIO_RING_FRAMES power of 2");
 #else
 _Static_assert(sizeof(pico_ipc_ctrl_msg_t) == 32, "pico_ipc_ctrl_msg_t must be 32 bytes");
+_Static_assert(sizeof(pico_frame_state_t) == 2768, "pico_frame_state_t must be 2768 bytes");
+_Static_assert(offsetof(pico_frame_state_t, last_gpu_us) == offsetof(pico_frame_state_t, refresh_rate_hz_x100) + 4,
+               "last_gpu_us must occupy former _pad0 slot");
 _Static_assert(sizeof(pico_late_pose_snapshot_t) == 352, "pico_late_pose_snapshot_t must be 352 bytes");
 _Static_assert(offsetof(pico_xr_shm_t, recenter_seq) == 24, "recenter_seq must be at offset 24");
 _Static_assert(offsetof(pico_xr_shm_t, guest_flags) == 28, "guest_flags must be at offset 28");

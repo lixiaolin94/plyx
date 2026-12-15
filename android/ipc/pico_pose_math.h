@@ -95,6 +95,16 @@ int pico_project_gaze_to_eye_ndc(const pico_pose_t *gaze_view_space,
                                  float *out_ndc_x,
                                  float *out_ndc_y);
 
+/* Finite-vergence projection (XR-3): accounts for eye X offset (m, e.g. -0.032 L / +0.032 R)
+ * relative to cyclopean VIEW origin at vergence diopters D = 1/distance_m clamped to [0, 3.33].
+ * D == 0 reduces identically to infinite-distance projection. */
+int pico_project_gaze_to_eye_ndc_vergence(const pico_pose_t *gaze_view_space,
+                                          const pico_fov_t *eye_fov,
+                                          float eye_offset_x_m,
+                                          float vergence_diopters,
+                                          float *out_ndc_x,
+                                          float *out_ndc_y);
+
 /* Horizontal floor-preserving recenter helpers (raw STAGE <-> recentered world) */
 float                 pico_wrap_angle_pi(float rad);
 float                 pico_quat_horizontal_yaw(pico_quat_t q);
@@ -103,6 +113,15 @@ pico_pose_t           pico_recenter_apply_pose(const pico_recenter_xform_t *xf,
                                                const pico_pose_t *raw_pose);
 pico_pose_t           pico_recenter_unapply_pose(const pico_recenter_xform_t *xf,
                                                  const pico_pose_t *recentered_pose);
+
+/* Wave 14: Exact 3x3 OpenXR per-eye rotational homography mapping current swapchain UV
+ * [u, v, 1] -> previous swapchain homogeneous UV [u_prev * w, v_prev * w, w] (row-major).
+ * Returns effective temporal blend alpha attenuated for large rotation (>0.8 deg) or
+ * translation (>2 mm), or 0.0f on invalid/discontinuous pose (>8 deg or >25 mm). */
+float pico_compute_eye_reproj_homography(const pico_view_t *prev_view,
+                                         const pico_view_t *curr_view,
+                                         float base_alpha,
+                                         float out_h[9]);
 
 /* Quaternion / vector helpers */
 pico_quat_t pico_quat_normalize(pico_quat_t q);
