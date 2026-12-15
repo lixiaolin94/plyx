@@ -173,7 +173,7 @@ set -e
 [ "$RC7" -ne 0 ] || fail "(7) expected non-zero exit when hlvr is missing"
 [ -f "$FILES7/boot_stage.txt" ] || fail "(7) boot_stage.txt was not written"
 STAGE7="$(tr -d '\r\n' < "$FILES7/boot_stage.txt")"
-assert_eq "$STAGE7" "ERR: Missing Half-Life: Alyx ARM64 binaries in /sdcard/PLyx/game" "(7) unexpected boot_stage.txt"
+assert_eq "$STAGE7" "ERR:MISSING_ARM64_BINARIES" "(7) unexpected boot_stage.txt"
 echo "[PASS] (7) missing depot exited rc=$RC7 with boot_stage='$STAGE7'"
 
 # ---------------------------------------------------------------------------
@@ -273,9 +273,65 @@ assert_eq "$EXACT_RC11" "15" "(11) expected exact return code 15 on copy failure
 [ ! -e "$GAME11/.valve_bin_sync.lock" ] || fail "(11) sync lock leaked after failure!"
 STAGE11="$(tr -d '\r\n' < "$FILES11/boot_stage.txt")"
 case "$STAGE11" in
-    "ERR: Failed syncing ARM64 game binaries"*) ;;
+    "ERR:SYNC_FAILED"*) ;;
     *) fail "(11) unexpected boot_stage on sync failure: $STAGE11" ;;
 esac
 echo "[PASS] (11) failed sync returned rc=$EXACT_RC11, wrote no stamp, released lock, boot_stage='$STAGE11'"
 
-echo "=== ALL 11 PLyx VALVE BINARY SYNC TESTS PASSED ==="
+# ---------------------------------------------------------------------------
+# Cases 12..16: Preflight validation (permission vs missing dir vs incomplete VPK)
+# ---------------------------------------------------------------------------
+echo "=== [12] Preflight: storage_perm=0 + unreadable game dir -> rc=16 ERR:NO_STORAGE_PERMISSION ==="
+CASE12="$TMP_ROOT/case12"
+mkdir -p "$CASE12/files"
+printf '0\n' > "$CASE12/files/storage_perm"
+set +e
+plyx_preflight_check_assets "$CASE12/files" "$CASE12/nonexistent/game" >/dev/null 2>&1
+RC12=$?
+set -e
+assert_eq "$RC12" "16" "(12) expected rc=16 for missing storage permission"
+assert_eq "$(tr -d '\r\n' < "$CASE12/files/boot_stage.txt")" "ERR:NO_STORAGE_PERMISSION" "(12) unexpected boot_stage"
+echo "[PASS] (12) storage_perm=0 produced rc=16 ERR:NO_STORAGE_PERMISSION"
+
+echo "=== [13] Preflight: storage_perm=0 but readable assets -> no false block ==="
+CASE13="$TMP_ROOT/case13"
+mkdir -p "$CASE13/files" "$CASE13/game/core" "$CASE13/game/hlvr"
+printf '0\n' > "$CASE13/files/storage_perm"
+printf 'CORE_GI\n' > "$CASE13/game/core/gameinfo.gi"
+printf 'HLVR_GI\n' > "$CASE13/game/hlvr/gameinfo.gi"
+printf 'VPK_DIR\n' > "$CASE13/game/hlvr/pak01_dir.vpk"
+plyx_preflight_check_assets "$CASE13/files" "$CASE13/game"
+echo "[PASS] (13) readable assets passed without false permission block"
+
+echo "=== [14] Preflight: storage_perm=1 + missing game dir -> rc=10 ERR:MISSING_GAME_DIR ==="
+CASE14="$TMP_ROOT/case14"
+mkdir -p "$CASE14/files"
+printf '1\n' > "$CASE14/files/storage_perm"
+set +e
+plyx_preflight_check_assets "$CASE14/files" "$CASE14/missing_game" >/dev/null 2>&1
+RC14=$?
+set -e
+assert_eq "$RC14" "10" "(14) expected rc=10 for missing game dir"
+assert_eq "$(tr -d '\r\n' < "$CASE14/files/boot_stage.txt")" "ERR:MISSING_GAME_DIR" "(14) unexpected boot_stage"
+echo "[PASS] (14) missing game dir produced rc=10 ERR:MISSING_GAME_DIR"
+
+echo "=== [15] Preflight: dirs present but missing pak01_dir.vpk -> rc=12 ERR:INCOMPLETE_GAME_ASSETS ==="
+CASE15="$TMP_ROOT/case15"
+mkdir -p "$CASE15/files" "$CASE15/game/core" "$CASE15/game/hlvr"
+printf '1\n' > "$CASE15/files/storage_perm"
+printf 'CORE_GI\n' > "$CASE15/game/core/gameinfo.gi"
+printf 'HLVR_GI\n' > "$CASE15/game/hlvr/gameinfo.gi"
+set +e
+plyx_preflight_check_assets "$CASE15/files" "$CASE15/game" >/dev/null 2>&1
+RC15=$?
+set -e
+assert_eq "$RC15" "12" "(15) expected rc=12 for incomplete Depot 546561 assets"
+assert_eq "$(tr -d '\r\n' < "$CASE15/files/boot_stage.txt")" "ERR:INCOMPLETE_GAME_ASSETS" "(15) unexpected boot_stage"
+echo "[PASS] (15) missing pak01_dir.vpk produced rc=12 ERR:INCOMPLETE_GAME_ASSETS"
+
+echo "=== [16] Preflight: complete Depot 546561 assets -> rc=0 ==="
+printf 'VPK_DIR\n' > "$CASE15/game/hlvr/pak01_dir.vpk"
+plyx_preflight_check_assets "$CASE15/files" "$CASE15/game"
+echo "[PASS] (16) complete Depot 546561 assets passed preflight"
+
+echo "=== ALL 16 PLyx PREFLIGHT & VALVE BINARY SYNC TESTS PASSED ==="

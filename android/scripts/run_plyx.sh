@@ -25,9 +25,16 @@ TMP_DIR="$FILES_DIR/tmp"
 CACHE_DIR="$FILES_DIR/mesa_cache"
 OPENVR_CFG_DIR="$FILES_DIR/.config/openvr"
 
+set_boot_stage_for() {
+    _sbs_dir="$1"
+    _sbs_msg="$2"
+    mkdir -p "$_sbs_dir" 2>/dev/null || true
+    printf '%s\n' "$_sbs_msg" > "$_sbs_dir/boot_stage.txt.sh.$$.tmp" 2>/dev/null && \
+        mv -f "$_sbs_dir/boot_stage.txt.sh.$$.tmp" "$_sbs_dir/boot_stage.txt" 2>/dev/null || true
+}
+
 set_boot_stage() {
-    printf '%s\n' "$1" > "$FILES_DIR/boot_stage.txt.tmp" 2>/dev/null && \
-        mv -f "$FILES_DIR/boot_stage.txt.tmp" "$FILES_DIR/boot_stage.txt" 2>/dev/null || true
+    set_boot_stage_for "$FILES_DIR" "$1"
 }
 
 read_opt() {
@@ -92,6 +99,37 @@ game/bin/linuxsteamrtarm64/libSDL2-2.0.so.0 libSDL2.so
 EOF
 }
 
+# Preflight validation of storage permission and Steam Depot 546561 assets before launching.
+# Distinguishes missing storage permission (rc=16), missing game dirs (rc=10), and
+# incomplete VPK/gameinfo transfers (rc=12) with structured ERR:<CODE> HUD states.
+plyx_preflight_check_assets() {
+    _pfa_files="${1:-$FILES_DIR}"
+    _pfa_ext="${2:-$EXT_GAME_DIR}"
+    _pfa_perm="$(read_opt "$_pfa_files/storage_perm" "unknown")"
+
+    if [ "$_pfa_perm" = "0" ] && [ ! -r "$_pfa_ext/hlvr/gameinfo.gi" ]; then
+        set_boot_stage_for "$_pfa_files" "ERR:NO_STORAGE_PERMISSION"
+        echo "[PLyx] FATAL: Storage permission not granted (storage_perm=0) and $_pfa_ext/hlvr/gameinfo.gi unreadable" >&2
+        return 16
+    fi
+
+    if [ ! -d "$_pfa_ext/hlvr" ] || [ ! -d "$_pfa_ext/core" ]; then
+        set_boot_stage_for "$_pfa_files" "ERR:MISSING_GAME_DIR"
+        echo "[PLyx] FATAL: External game directories missing at $_pfa_ext/{core,hlvr}" >&2
+        return 10
+    fi
+
+    if [ ! -s "$_pfa_ext/core/gameinfo.gi" ] || \
+       [ ! -s "$_pfa_ext/hlvr/gameinfo.gi" ] || \
+       [ ! -s "$_pfa_ext/hlvr/pak01_dir.vpk" ]; then
+        set_boot_stage_for "$_pfa_files" "ERR:INCOMPLETE_GAME_ASSETS"
+        echo "[PLyx] FATAL: Incomplete Depot 546561 assets in $_pfa_ext (need core/gameinfo.gi, hlvr/gameinfo.gi, hlvr/pak01_dir.vpk)" >&2
+        return 12
+    fi
+
+    return 0
+}
+
 # Stage user-supplied unmodified Valve ARM64 binaries from /sdcard/PLyx/game/ into app-private
 # executable storage on first launch with atomic directory swap, full-manifest self-healing,
 # fsync durability, and explicit error checks (POSIX/mksh/Toybox safe even under `if !`).
@@ -112,10 +150,7 @@ plyx_sync_external_valve_bins() {
     if [ ! -f "$_svb_ext_bin/hlvr" ] || [ ! -s "$_svb_ext_bin/hlvr" ] || \
        [ ! -f "$_svb_ext_bin/libengine2.so" ] || [ ! -s "$_svb_ext_bin/libengine2.so" ] || \
        [ ! -f "$_svb_ext_hlvr_bin/libclient.so" ] || [ ! -s "$_svb_ext_hlvr_bin/libclient.so" ]; then
-        mkdir -p "$_svb_files" 2>/dev/null || true
-        printf '%s\n' "ERR: Missing Half-Life: Alyx ARM64 binaries in /sdcard/PLyx/game" \
-            > "$_svb_files/boot_stage.txt.tmp" 2>/dev/null && \
-            mv -f "$_svb_files/boot_stage.txt.tmp" "$_svb_files/boot_stage.txt" 2>/dev/null || true
+        set_boot_stage_for "$_svb_files" "ERR:MISSING_ARM64_BINARIES"
         echo "[PLyx] FATAL: Missing Half-Life: Alyx ARM64 binaries in $_svb_ext_game (expected bin/linuxsteamrtarm64/{hlvr,libengine2.so} and hlvr/bin/linuxsteamrtarm64/libclient.so)" >&2
         return 14
     fi
@@ -195,9 +230,7 @@ plyx_sync_external_valve_bins() {
     done
     if [ "$_svb_lock_acquired" != "1" ]; then
         echo "[PLyx] FATAL: Could not acquire sync lock $_svb_lock" >&2
-        printf '%s\n' "ERR: Failed syncing ARM64 game binaries (sync lock busy)" \
-            > "$_svb_files/boot_stage.txt.tmp" 2>/dev/null && \
-            mv -f "$_svb_files/boot_stage.txt.tmp" "$_svb_files/boot_stage.txt" 2>/dev/null || true
+        set_boot_stage_for "$_svb_files" "ERR:SYNC_FAILED|lock_busy"
         return 15
     fi
 
@@ -219,9 +252,7 @@ plyx_sync_external_valve_bins() {
     _svb_fail() {
         _svb_reason="$1"
         rm -rf "$_svb_bin_new" "$_svb_hlvr_new" "$_svb_manifest_tmp" "$_svb_stamp_tmp" "$_svb_sym_list" "$_svb_lock" 2>/dev/null || true
-        printf '%s\n' "ERR: Failed syncing ARM64 game binaries (check storage space/permissions)" \
-            > "$_svb_files/boot_stage.txt.tmp" 2>/dev/null && \
-            mv -f "$_svb_files/boot_stage.txt.tmp" "$_svb_files/boot_stage.txt" 2>/dev/null || true
+        set_boot_stage_for "$_svb_files" "ERR:SYNC_FAILED"
         echo "[PLyx] FATAL: $_svb_reason" >&2
         return 15
     }
@@ -234,9 +265,7 @@ plyx_sync_external_valve_bins() {
     mkdir -p "$_svb_bin_new/linuxsteamrtarm64" "$_svb_hlvr_new/linuxsteamrtarm64" || \
         { _svb_fail "Failed creating staging directories under $_svb_game"; return 15; }
 
-    printf '%s\n' "2/5 首次同步正版 ARM64 游戏运行库..." \
-        > "$_svb_files/boot_stage.txt.tmp" 2>/dev/null && \
-        mv -f "$_svb_files/boot_stage.txt.tmp" "$_svb_files/boot_stage.txt" 2>/dev/null || true
+    set_boot_stage_for "$_svb_files" "2/5 SYNCING_BINS"
 
     : > "$_svb_manifest_tmp" || { _svb_fail "Failed creating manifest $_svb_manifest_tmp"; return 15; }
 
@@ -656,17 +685,17 @@ mkdir -p "$TMP_DIR" "$TMP_DIR/fontconfig" "$CACHE_DIR" "$CACHE_DIR/fontconfig" \
          "$OPENVR_CFG_DIR" "$GAME_DIR/hlvr"
 chmod 700 "$TMP_DIR/fontconfig" "$CACHE_DIR/fontconfig" "$FILES_DIR/.fontconfig" 2>/dev/null || true
 
-set_boot_stage "2/5 挂载正版资源与简体中文配置..."
-
 echo "[PLyx][S5] Launching clean-room Half-Life: Alyx (org.plyx.runtime)"
 echo "[PLyx][S5] files=$FILES_DIR nativeLib=$NATIVE_LIB_DIR ext=$EXT_GAME_DIR sock=${PICO_XR_SOCK:-unset} audio=${PICO_AUDIO_SOCK:-unset}"
 
-# 1. Verify external VPK game assets and stage unmodified Valve ARM64 binaries from /sdcard/PLyx/game/
-if [ ! -d "$EXT_GAME_DIR/hlvr" ] || [ ! -d "$EXT_GAME_DIR/core" ]; then
-    set_boot_stage "ERR: Missing Half-Life: Alyx game assets in /sdcard/PLyx/game (check storage permissions)"
-    echo "[PLyx] FATAL: External VPK assets not accessible at $EXT_GAME_DIR/{core,hlvr}" >&2
-    exit 10
+# 1. Preflight-verify storage permission & Steam Depot 546561 assets BEFORE overwriting boot_stage
+_preflight_rc=0
+plyx_preflight_check_assets "$FILES_DIR" "$EXT_GAME_DIR" || _preflight_rc=$?
+if [ "$_preflight_rc" -ne 0 ]; then
+    exit "$_preflight_rc"
 fi
+
+set_boot_stage "2/5 挂载正版资源与简体中文配置..."
 
 _sync_rc=0
 plyx_sync_external_valve_bins "$FILES_DIR" "$GAME_DIR" "$EXT_GAME_DIR" "$RT_DIR" || _sync_rc=$?
@@ -742,6 +771,7 @@ done
 
 # 1c. Save persistence (Opus H4 + N-H1 atomic migration) & 30m TTL sandbox isolation (Opus C1 + N-H2)
 if ! plyx_configure_save_link "$FILES_DIR" "$GAME_DIR" "$EXT_GAME_DIR"; then
+    set_boot_stage "ERR:SAVE_MOUNT_FAILED"
     exit 13
 fi
 
@@ -774,6 +804,7 @@ fi
 # 2. Configure OpenVR runtime discovery (VR_OVERRIDE + openvrpaths.vrpath -> S5 xrizer vrclient.so)
 XRIZER_ROOT="$RT_DIR/xrizer"
 if [ ! -r "$XRIZER_ROOT/bin/linuxarm64/vrclient.so" ]; then
+    set_boot_stage "ERR:RUNTIME_CORRUPT"
     echo "[PLyx][S5] FATAL: S5 xrizer vrclient.so missing at $XRIZER_ROOT/bin/linuxarm64/vrclient.so" >&2
     exit 11
 fi
@@ -873,7 +904,7 @@ export HLVR_EXE_PATH="$BIN_DIR/hlvr"
 export QUEST_ASYNC_PIPELINES="1"
 export PICO_ASYNC_WORKERS="$(read_opt "$FILES_DIR/pico_async_workers" "4")"
 export QUEST_PIPELINE_CACHE_DIR="$CACHE_DIR/pipeline_cache"
-export QUEST_GPU_HEAP_MB="$(read_opt "$FILES_DIR/pico_gpu_heap_mb" "2560")"
+export QUEST_GPU_HEAP_MB="$(read_opt "$FILES_DIR/pico_gpu_heap_mb" "3200")"
 export QUEST_MEM_RESERVE_MB="$(read_opt "$FILES_DIR/pico_mem_reserve_mb" "1536")"
 export SDL_VIDEODRIVER="offscreen"
 export SDL_AUDIODRIVER="alsa"
@@ -928,18 +959,23 @@ case "$VR_FDM" in
         VR_FDM="1"
         ;;
 esac
-# Wave 8 shipping Eye-Tracked FDM defaults when VR_FDM=1 (mode=4 + t288 + ignz=1 + max_frag_area=2);
+# Wave 16A shipping Eye-Tracked FDM defaults when VR_FDM=1
+# (mode=4 + t288 + ignz=1 + max_frag_area=2 + native fove_level ultra 0.22..0.22: 1x1 core, 2x2 periphery, zero 4x4 blocks);
 # when VR_FDM=0 (explicit override), leave all TU_FDM_* vars unset unless explicitly overridden.
 if [ "$VR_FDM" = "1" ]; then
     _FDM_DEF_MODE="4"
     _FDM_DEF_TILE="288"
     _FDM_DEF_IGNZ="1"
     _FDM_DEF_FRAG="2"
+    _FDM_DEF_FOVE_INNER=""
+    _FDM_DEF_FOVE_OUTER=""
 else
     _FDM_DEF_MODE=""
     _FDM_DEF_TILE=""
     _FDM_DEF_IGNZ="0"
     _FDM_DEF_FRAG=""
+    _FDM_DEF_FOVE_INNER=""
+    _FDM_DEF_FOVE_OUTER=""
 fi
 if [ "$(read_opt "$FILES_DIR/s5_fdm_no_offset" "0")" = "1" ]; then
     export PICO_VK_FILTER_FDM_OFFSET=1
@@ -1008,14 +1044,214 @@ if [ -n "$GRIP_PITCH_DEG" ]; then
     export PICO_GRIP_PITCH_DEG="$GRIP_PITCH_DEG"
     echo "[PLyx][S5] PICO_GRIP_PITCH_DEG=$PICO_GRIP_PITCH_DEG"
 fi
+GAZE_VERGENCE_D="$(read_opt "$FILES_DIR/gaze_vergence_diopters" "0.85")"
+export PICO_GAZE_VERGENCE_D="$GAZE_VERGENCE_D"
+echo "[PLyx][S6] PICO_GAZE_VERGENCE_D=$PICO_GAZE_VERGENCE_D"
+
+MAX_TICKS="$(read_opt "$FILES_DIR/s5_max_ticks" "36")"
+TARGET_FPS="${PICO_REFRESH_HZ:-72}"
+case "$TARGET_FPS" in
+    72|90) ;;
+    *) TARGET_FPS="72" ;;
+esac
+FIDELITY_AUTO="$(read_opt "$FILES_DIR/s5_fidelity_auto" "1")"
+FIDELITY_EXTRA_MS="$(read_opt "$FILES_DIR/s5_fidelity_extra_ms" "1.5")"
+TEX_POOL_MB="$(read_opt "$FILES_DIR/s5_tex_pool_mb" "2048")"
+MAX_TEX_RES="$(read_opt "$FILES_DIR/s5_max_tex_res" "4096")"
+ANISO_QUAL="$(read_opt "$FILES_DIR/s5_aniso" "5")"
+TEX_THROTTLE_COUNT="$(read_opt "$FILES_DIR/s5_tex_throttle_count" "16")"
+TEX_THROTTLE_MB="$(read_opt "$FILES_DIR/s5_tex_throttle_mb" "48")"
+TEX_THROTTLE_OVER="$(read_opt "$FILES_DIR/s5_tex_throttle_over" "8")"
+PRELOAD_TEX="$(read_opt "$FILES_DIR/s5_preload_tex" "0")"
+MIP_BIAS="$(read_opt "$FILES_DIR/s5_mip_bias" "0.10")"
+INDIRECT_SPEC="$(read_opt "$FILES_DIR/s5_indirect_spec" "-1")"
+CUSTOM_RESOLVE="$(read_opt "$FILES_DIR/s5_custom_resolve" "0")"
+DEPTH_PREPASS="$(read_opt "$FILES_DIR/s5_depth_prepass" "0")"
+FOVE_SQUARE="$(read_opt "$FILES_DIR/s5_fove_square" "0")"
+FOVE_INNER="$(read_opt "$FILES_DIR/s5_fove_inner" "$_FDM_DEF_FOVE_INNER")"
+FOVE_OUTER="$(read_opt "$FILES_DIR/s5_fove_outer" "$_FDM_DEF_FOVE_OUTER")"
+[ "$FOVE_INNER" = "def" ] && FOVE_INNER=""
+[ "$FOVE_OUTER" = "def" ] && FOVE_OUTER=""
+FOVE_MIN="$(read_opt "$FILES_DIR/s5_fove_min" "")"
+SUN_CASCADE0="$(read_opt "$FILES_DIR/s5_sun_cascade0" "4.5")"
+SUN_CASCADE1="$(read_opt "$FILES_DIR/s5_sun_cascade1" "1.0")"
+LOD_SCALE="$(read_opt "$FILES_DIR/s5_lod_scale" "")"
+SPOTLIGHT_SHADOWS="$(read_opt "$FILES_DIR/s5_spotlight_shadows" "1")"
+SHADOWS_EN="$(read_opt "$FILES_DIR/s5_shadows" "1")"
+case "$SHADOWS_EN" in 0|1) ;; *) SHADOWS_EN="1" ;; esac
+FAST_HOLOGRAM="$(read_opt "$FILES_DIR/s5_fast_hologram" "")"
+case "$FAST_HOLOGRAM" in ""|0|1) ;; *) FAST_HOLOGRAM="" ;; esac
+CACHED_LIGHTS="$(read_opt "$FILES_DIR/s5_cached_lights" "1")"
+case "$CACHED_LIGHTS" in 0|1) ;; *) CACHED_LIGHTS="1" ;; esac
+MIN_SCALE_MODE="$(read_opt "$FILES_DIR/s5_min_scale_mode" "default")"
+case "$MIN_SCALE_MODE" in default|soft_low) ;; *) MIN_SCALE_MODE="default" ;; esac
+AOPROXY_EN="$(read_opt "$FILES_DIR/s5_aoproxy" "1")"
+VOL_FOG_DECKARD="$(read_opt "$FILES_DIR/s5_vol_fog_deckard" "0")"
+VOL_FOG_W="$(read_opt "$FILES_DIR/s5_vol_fog_w" "48")"
+VOL_FOG_H="$(read_opt "$FILES_DIR/s5_vol_fog_h" "48")"
+VOL_FOG_D="$(read_opt "$FILES_DIR/s5_vol_fog_d" "32")"
+REPROJ_CPU_AUTO="$(read_opt "$FILES_DIR/s5_reproj_cpu_auto" "2")"
+DECOUPLE_TICK="$(read_opt "$FILES_DIR/s5_decouple_tick" "0")"
+
+_valid_range_float() {
+    if ! command -v awk >/dev/null 2>&1; then
+        echo "[PLyx][S6] WARN: awk unavailable; skipping float range check for '$1'" >&2
+        return 0
+    fi
+    awk -v v="$1" -v lo="$2" -v hi="$3" 'BEGIN {
+        if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) exit 1;
+        exit !(v + 0.0 >= lo + 0.0 && v + 0.0 <= hi + 0.0);
+    }' 2>/dev/null
+}
+if ! _valid_range_float "$FIDELITY_EXTRA_MS" "0.5" "4.0"; then
+    echo "[PLyx][S6] WARN: invalid s5_fidelity_extra_ms='$FIDELITY_EXTRA_MS' (expected 0.5..4.0), defaulting to 1.5" >&2
+    FIDELITY_EXTRA_MS="1.5"
+fi
+if ! _valid_range_float "$SUN_CASCADE1" "0.0" "4.0"; then
+    echo "[PLyx][S6] WARN: invalid s5_sun_cascade1='$SUN_CASCADE1' (expected 0.0..4.0), defaulting to 1.0" >&2
+    SUN_CASCADE1="1.0"
+fi
+if [ -n "$LOD_SCALE" ] && ! _valid_range_float "$LOD_SCALE" "0.1" "8.0"; then
+    echo "[PLyx][S6] WARN: invalid s5_lod_scale='$LOD_SCALE' (expected 0.1..8.0), ignoring" >&2
+    LOD_SCALE=""
+fi
+for _vfn in VOL_FOG_W VOL_FOG_H VOL_FOG_D; do
+    eval "_vfv=\$$_vfn"
+    case "$_vfv" in
+        *[!0-9]*|""|????*)
+            eval "$_vfn=48"
+            [ "$_vfn" = "VOL_FOG_D" ] && VOL_FOG_D="32"
+            ;;
+        *)
+            if [ "$_vfv" -lt 16 ] || [ "$_vfv" -gt 256 ]; then
+                eval "$_vfn=48"
+                [ "$_vfn" = "VOL_FOG_D" ] && VOL_FOG_D="32"
+            fi
+            ;;
+    esac
+done
+
+if [ "$SPOTLIGHT_SHADOWS" = "1" ]; then
+    DISABLE_SPOT_SHADOWS="0"
+else
+    DISABLE_SPOT_SHADOWS="1"
+fi
+if [ "$VOL_FOG_DECKARD" = "1" ]; then
+    VOL_FOG_DISABLE="0"
+    VR_EN_VOL_FOG="1"
+else
+    VOL_FOG_DISABLE="1"
+    VR_EN_VOL_FOG="0"
+fi
+_valid_unit_float() {
+    case "$1" in
+        0|1) return 0 ;;
+        0.[0-9]*)
+            case "${1#0.}" in
+                *[!0-9]*|"") return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        1.0*)
+            case "${1#1.}" in
+                *[!0]*|"") return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+FOVE_RADIAL_ARGS=""
+if [ -n "$FOVE_INNER" ]; then
+    if ! _valid_unit_float "$FOVE_INNER"; then
+        echo "[PLyx][S6] WARN: invalid s5_fove_inner='$FOVE_INNER' (expected float in [0,1]), ignoring" >&2
+        FOVE_INNER=""
+    fi
+fi
+if [ -n "$FOVE_OUTER" ]; then
+    if ! _valid_unit_float "$FOVE_OUTER"; then
+        echo "[PLyx][S6] WARN: invalid s5_fove_outer='$FOVE_OUTER' (expected float in [0,1]), ignoring" >&2
+        FOVE_OUTER=""
+    fi
+fi
+if [ -n "$FOVE_INNER" ] && [ -n "$FOVE_OUTER" ]; then
+    if awk -v a="$FOVE_INNER" -v b="$FOVE_OUTER" 'BEGIN { exit !(a > b) }' 2>/dev/null; then
+        echo "[PLyx][S6] WARN: s5_fove_inner='$FOVE_INNER' > s5_fove_outer='$FOVE_OUTER', clamping outer=inner" >&2
+        FOVE_OUTER="$FOVE_INNER"
+    fi
+fi
+[ -n "$FOVE_INNER" ] && FOVE_RADIAL_ARGS="$FOVE_RADIAL_ARGS +fove_radial_inner $FOVE_INNER"
+[ -n "$FOVE_OUTER" ] && FOVE_RADIAL_ARGS="$FOVE_RADIAL_ARGS +fove_radial_outer $FOVE_OUTER"
+if [ -n "$FOVE_MIN" ]; then
+    case "$FOVE_MIN" in
+        *[!0-9]*)
+            echo "[PLyx][S6] WARN: non-integer s5_fove_min='$FOVE_MIN' (expected 0..255), ignoring" >&2
+            FOVE_MIN=""
+            ;;
+        *)
+            if [ "$FOVE_MIN" -lt 0 ] || [ "$FOVE_MIN" -gt 255 ]; then
+                echo "[PLyx][S6] WARN: out-of-range s5_fove_min='$FOVE_MIN' (expected 0..255), ignoring" >&2
+                FOVE_MIN=""
+            fi
+            ;;
+    esac
+fi
+
 MAP_ARG="$(read_opt "$FILES_DIR/s5_map" "startup")"
+case "$MAP_ARG" in
+    ""|/*|*..*|*[!A-Za-z0-9_/-]*)
+        echo "[PLyx][S6] WARN: invalid s5_map='$MAP_ARG', defaulting to startup" >&2
+        MAP_ARG="startup"
+        ;;
+esac
+LOAD_SAVE="$(read_opt "$FILES_DIR/s5_load_save" "")"
+if [ -n "$LOAD_SAVE" ]; then
+    case "$LOAD_SAVE" in
+        /*|*..*|*[!A-Za-z0-9_/-]*)
+            echo "[PLyx][S6] WARN: invalid s5_load_save='$LOAD_SAVE', ignoring" >&2
+            LOAD_SAVE=""
+            ;;
+    esac
+fi
 EXTRA_ARGS=""
 if [ -r "$FILES_DIR/s5_extra_args" ]; then
     EXTRA_ARGS="$(cat "$FILES_DIR/s5_extra_args")"
 fi
 
 rm -f "$GAME_DIR/hlvr/vr_fidelity_levels_override.csv"
-cat > "$GAME_DIR/hlvr/vr_fidelity_levels_override.csv" <<EOF
+if [ "$FIDELITY_AUTO" = "1" ] && [ "$MIN_SCALE_MODE" = "soft_low" ]; then
+    cat > "$GAME_DIR/hlvr/vr_fidelity_levels_override.csv" <<EOF
+hlvr,default,vr_msaa,vr_render_target_scale,min_gpu_memory,min_width,min_height,
+0,,$MSAA,0.580,,,,
+1,,$MSAA,0.635,,,,
+2,,$MSAA,0.688,,,,
+3,,$MSAA,0.745,,,,
+4,1,$MSAA,0.810,,,,
+5,,$MSAA,0.858,,,,
+6,,$MSAA,0.905,,,,
+7,,$MSAA,0.953,,,,
+8,,$MSAA,1.000,,,,
+end,,,,,,,
+EOF
+elif [ "$FIDELITY_AUTO" = "1" ]; then
+    # Wave 15.1 dynamic super-resolution ladder inside 2176x2016 (84% OpenXR) with 2x2 FDM:
+    # Levels 0-1 (1488x1392 / 1584x1440) keep heavy startup Vista locked at 72Hz;
+    # gameplay climbs smoothly to 1776x1632 -> 2112x2016 with zero 4x4 peripheral blocks.
+    cat > "$GAME_DIR/hlvr/vr_fidelity_levels_override.csv" <<EOF
+hlvr,default,vr_msaa,vr_render_target_scale,min_gpu_memory,min_width,min_height,
+0,,$MSAA,0.688,,,,
+1,,$MSAA,0.725,,,,
+2,,$MSAA,0.762,,,,
+3,1,$MSAA,0.810,,,,
+4,,$MSAA,0.858,,,,
+5,,$MSAA,0.882,,,,
+6,,$MSAA,0.930,,,,
+7,,$MSAA,0.953,,,,
+8,,$MSAA,1.000,,,,
+end,,,,,,,
+EOF
+else
+    cat > "$GAME_DIR/hlvr/vr_fidelity_levels_override.csv" <<EOF
 hlvr,default,vr_msaa,vr_render_target_scale,min_gpu_memory,min_width,min_height,
 0,,$MSAA,1.00,,,,
 1,,$MSAA,1.00,,,,
@@ -1028,6 +1264,7 @@ hlvr,default,vr_msaa,vr_render_target_scale,min_gpu_memory,min_width,min_height,
 8,,$MSAA,1.00,,,,
 end,,,,,,,
 EOF
+fi
 
 cat > "$GAME_DIR/hlvr/cfg/autoexec.cfg" <<EOF
 echo "=== PICO ALYX S5 PARITY AUTOEXEC ==="
@@ -1047,37 +1284,46 @@ autosave_fully_async 1
 host_timescale 1
 host_framerate 0
 host_force_frametime_to_equal_tick_interval 0
-engine_vr_max_ticks_to_simulate 36
+engine_vr_max_ticks_to_simulate $MAX_TICKS
 
 vr_companion_window_force_off 1
-vr_target_fps 72
-vr_fidelity_level_auto 1
+vr_target_fps $TARGET_FPS
+vr_fidelity_level_auto $FIDELITY_AUTO
 vr_fidelity_level_spew 0
-vr_fidelity_target_extra_ms 2.5
+vr_fidelity_target_extra_ms $FIDELITY_EXTRA_MS
 vr_force_native_resolution_for_invisible_hands 0
 vr_foveation_disable_for_invisible_hands 0
 
 vr_msaa $MSAA
 r_post_fxaa $POST_FXAA
-vr_custom_msaa_resolve 0
+vr_custom_msaa_resolve $CUSTOM_RESOLVE
+vr_render_tiler_mode 1
+vr_depth_prepass $DEPTH_PREPASS
 vr_fdm $VR_FDM
+fove_square $FOVE_SQUARE
 
 vr_stencil_hidden_pixels 1
 vr_hidden_pixels_use_depth 1
 sc_bounds_group_cull 1
 sc_perdrawculling 1
 
+r_shadows $SHADOWS_EN
+r_mixed_shadows 0
 r_high_quality_shadows 0
 vr_allow_time_sliced_shadow_map_rendering 1
-vr_enable_cached_lights 1
+vr_enable_cached_lights $CACHED_LIGHTS
 vr_shadow_map_culling 1
-r_mixed_shadows_max_important_shadow_casters 2
-vr_single_light_fast_path_sun_cascade_0_texels_per_world 2.0
-vr_single_light_fast_path_sun_cascade_1_texels_per_world 0.0
+r_mixed_shadows_max_important_shadow_casters 0
+vr_single_light_fast_path_sun_cascade_0_texels_per_world $SUN_CASCADE0
+vr_single_light_fast_path_sun_cascade_1_texels_per_world $SUN_CASCADE1
+sc_disable_spotlight_shadows $DISABLE_SPOT_SHADOWS
 
 r_translucent 1
 r_drawsprites 1
-vr_aoproxy_enable 0
+r_indirect_specular_force_scale $INDIRECT_SPEC
+vr_aoproxy_enable $AOPROXY_EN
+vr_aoproxy_stencil_hidden_pixels 1
+r_aoproxy_cull_dist 10
 r_ssao 0
 r_ssr 0
 r_bloom_compute 0
@@ -1087,6 +1333,9 @@ cl_particle_max_count 512
 r_particle_max_draw_distance 1800
 cl_particle_fallback_base 4
 cl_particle_fallback_multiplier 2
+volume_fog_disable $VOL_FOG_DISABLE
+volume_fog_clipmaps_enabled 0
+vr_enable_volume_fog $VR_EN_VOL_FOG
 
 cl_phys_sleep_enable 1
 sv_phys_sleep_enable 1
@@ -1095,31 +1344,68 @@ vr_held_object_use_particle_glow 0
 cl_ragdoll_limit 2
 g_ragdoll_maxcount 2
 cloth_rigid_update 1
-r_texture_stream_max_resolution 2048
-r_max_texture_pool_size 1280
-r_texture_pool_size 1280
-r_texturefilteringquality 1
+r_texture_stream_max_resolution $MAX_TEX_RES
+r_max_texture_pool_size $TEX_POOL_MB
+r_texture_pool_size $TEX_POOL_MB
+r_texture_stream_resolution_bias_min 1.0
+r_texture_stream_throttle_count $TEX_THROTTLE_COUNT
+r_texture_stream_throttle_amount $TEX_THROTTLE_MB
+r_texture_stream_throttle_count_over_budget $TEX_THROTTLE_OVER
+r_texture_pool_increase_rate 512.0
+r_texture_eager_eviction 0
+r_texture_budget_dynamic 1
+r_texture_stream_mip_bias $MIP_BIAS
+r_texturefilteringquality $ANISO_QUAL
+r_texture_nonstreaming_load 1
+r_texture_hookup_uses_threadpool 1
 
 r_vulkan_reorder_submissions 1
 vulkan_batch_submits 1
-r_defer_async_texture_updates 1
+r_defer_async_texture_updates 0
 
 closecaption 1
 cc_subtitles 1
 hlvr_closed_caption_type 1
 cc_lang $HLVR_LANG
-r_texture_eager_eviction 0
-r_texture_budget_dynamic 1
-r_texture_stream_mip_bias 0
-r_shadows 1
-vr_single_light_fast_path_sun_cascade_0_texels_per_world 0
-vr_single_light_fast_path_sun_cascade_1_texels_per_world 0
-r_mixed_shadows 0
-r_high_quality_shadows 0
-r_mixed_shadows_max_important_shadow_casters 0
 EOF
+if [ "$VOL_FOG_DECKARD" = "1" ]; then
+    cat >> "$GAME_DIR/hlvr/cfg/autoexec.cfg" <<EOF
+volume_fog_width $VOL_FOG_W
+volume_fog_height $VOL_FOG_H
+volume_fog_depth $VOL_FOG_D
+EOF
+fi
+if [ -n "$FAST_HOLOGRAM" ]; then
+    printf 'vr_fast_hologram %s\n' "$FAST_HOLOGRAM" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
+if [ -n "$LOD_SCALE" ]; then
+    printf 'sc_lod_distance_scale_override %s\n' "$LOD_SCALE" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
 if [ -n "$FOVE_LEVEL" ]; then
     printf 'fove_level %s\n' "$FOVE_LEVEL" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
+if [ -n "$FOVE_INNER" ]; then
+    printf 'fove_radial_inner %s\n' "$FOVE_INNER" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
+if [ -n "$FOVE_OUTER" ]; then
+    printf 'fove_radial_outer %s\n' "$FOVE_OUTER" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
+if [ -n "$FOVE_MIN" ]; then
+    printf 'fove_radial_min %s\n' "$FOVE_MIN" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+fi
+REPROJ_ARGS=""
+if [ -n "$REPROJ_CPU_AUTO" ]; then
+    printf 'vr_reprojection_cpu_auto %s\n' "$REPROJ_CPU_AUTO" >> "$GAME_DIR/hlvr/cfg/autoexec.cfg"
+    REPROJ_ARGS="+vr_reprojection_cpu_auto $REPROJ_CPU_AUTO"
+fi
+DECOUPLE_ARGS=""
+if [ "$DECOUPLE_TICK" = "1" ]; then
+    DECOUPLE_ARGS="-dev +vr_decouple_tick_rate_and_display_rate 1"
+fi
+
+PRELOAD_ARGS=""
+if [ "$PRELOAD_TEX" = "1" ]; then
+    PRELOAD_ARGS="-preloadtextures"
 fi
 
 PICO_EXEC="$NATIVE_LIB_DIR/libpico_exec.so"
@@ -1127,14 +1413,20 @@ LD_LINUX="$NATIVE_LIB_DIR/libld_linux.so"
 HLVR_BIN="$BIN_DIR/hlvr"
 
 if [ ! -x "$PICO_EXEC" ] || [ ! -x "$LD_LINUX" ] || [ ! -x "$HLVR_BIN" ]; then
-    set_boot_stage "ERR: Missing runtime executable(s) (reinstall PLyx APK or check /sdcard/PLyx/game)"
+    set_boot_stage "ERR:RUNTIME_CORRUPT|missing_exec"
     echo "[PLyx] FATAL: Missing executable(s): exec=$PICO_EXEC ld=$LD_LINUX hlvr=$HLVR_BIN" >&2
     exit 12
 fi
 
 set_boot_stage "4/5 启动 Source 2 引擎与 OpenVR 桥接..."
-echo "[PLyx][S5] Preset: ${PICO_EYE_WIDTH:-1656}x${PICO_EYE_HEIGHT:-1536} MSAA=${MSAA}x FXAA=$POST_FXAA FDM=$VR_FDM max_frag_area=${TU_FDM_MAX_FRAG_AREA:-unset} 72Hz TU_DEBUG=$TU_DEBUG map=$MAP_ARG subtitles=$HLVR_LANG preload=$PRELOAD_LIST"
+echo "[PLyx][S5] Preset: ${PICO_EYE_WIDTH:-2176}x${PICO_EYE_HEIGHT:-2016} MSAA=${MSAA}x FXAA=$POST_FXAA resolve=$CUSTOM_RESOLVE prepass=$DEPTH_PREPASS aniso=$ANISO_QUAL mip=$MIP_BIAS tex_max=$MAX_TEX_RES pool=${TEX_POOL_MB}M preload_tex=$PRELOAD_TEX auto_fid=$FIDELITY_AUTO scale_mode=$MIN_SCALE_MODE extra_ms=$FIDELITY_EXTRA_MS FDM=$VR_FDM tile=${TU_FDM_MAX_TILE_DIM:-unset} max_frag_area=${TU_FDM_MAX_FRAG_AREA:-unset} fove_radial=${FOVE_INNER:-def}..${FOVE_OUTER:-def} shad=$SHADOWS_EN sun=$SUN_CASCADE0 sun1=$SUN_CASCADE1 spot=$SPOTLIGHT_SHADOWS cachel=$CACHED_LIGHTS fholo=${FAST_HOLOGRAM:-def} ao=$AOPROXY_EN vfog=${VOL_FOG_DECKARD}(${VOL_FOG_W}x${VOL_FOG_H}x${VOL_FOG_D}) lod=${LOD_SCALE:-def} ${PICO_REFRESH_HZ:-72}Hz TU_DEBUG=$TU_DEBUG map=$MAP_ARG load=${LOAD_SAVE:-none} subtitles=$HLVR_LANG preload=$PRELOAD_LIST"
 cd "$GAME_DIR"
+
+if [ -n "$LOAD_SAVE" ]; then
+    set -- +map "$MAP_ARG" +load "$LOAD_SAVE"
+else
+    set -- +map "$MAP_ARG"
+fi
 
 # shellcheck disable=SC2086
 exec "$PICO_EXEC" "$LD_LINUX" \
@@ -1145,49 +1437,35 @@ exec "$PICO_EXEC" "$LD_LINUX" \
     -vulkan \
     -game hlvr \
     -novid \
+    $PRELOAD_ARGS \
+    -maxtextureres "$MAX_TEX_RES" \
     +hl_vr_intro_always 0 \
     +host_timescale 1 \
     +host_framerate 0 \
     +host_force_frametime_to_equal_tick_interval 0 \
-    +engine_vr_max_ticks_to_simulate 36 \
-    +vr_companion_window_force_off 1 \
+    +engine_vr_max_ticks_to_simulate "$MAX_TICKS" \
+    +vr_target_fps "$TARGET_FPS" \
+    $REPROJ_ARGS \
+    $DECOUPLE_ARGS \
     +vr_custom_resolve_depth 0 \
     +vr_enable_depth_resolve 0 \
-    +vr_enable_volume_fog 0 \
-    +vr_fdm "$VR_FDM" \
-    $FOVE_LEVEL_ARGS \
     +vr_symmetric_fov 0 \
-    +r_texture_stream_max_resolution 2048 \
-    -maxtextureres 2048 \
-    +r_texture_budget_dynamic 1 \
-    +r_max_texture_pool_size 1280 \
-    +r_texture_pool_size 1280 \
-    +r_texture_eager_eviction 0 \
-    +r_vulkan_reorder_submissions 1 \
-    +vulkan_batch_submits 1 \
-    +r_defer_async_texture_updates 1 \
+    +vr_fdm "$VR_FDM" \
+    +fove_square "$FOVE_SQUARE" \
+    $FOVE_LEVEL_ARGS \
+    $FOVE_RADIAL_ARGS \
     +vr_msaa "$MSAA" \
     +r_post_fxaa "$POST_FXAA" \
-    +r_mixed_shadows_max_important_shadow_casters 0 \
+    +vr_custom_msaa_resolve "$CUSTOM_RESOLVE" \
+    +vr_depth_prepass "$DEPTH_PREPASS" \
+    +r_texturefilteringquality "$ANISO_QUAL" \
+    +r_texture_stream_mip_bias "$MIP_BIAS" \
+    +r_indirect_specular_force_scale "$INDIRECT_SPEC" \
     +xen_foliage_clientanim 0 \
     +r_grass_quality 0 \
-    +r_ssao 0 \
-    +r_ssr 0 \
-    +r_shadows 1 \
-    +vr_single_light_fast_path_sun_cascade_0_texels_per_world 0 \
-    +vr_single_light_fast_path_sun_cascade_1_texels_per_world 0 \
-    +r_mixed_shadows 0 \
-    +r_high_quality_shadows 0 \
-    +r_mixed_shadows_max_important_shadow_casters 0 \
     +sc_force_lod_level -1 \
-    +sc_lod_distance_scale_override -1 \
+    +sc_lod_distance_scale_override "${LOD_SCALE:--1}" \
     +mat_dof_enabled 0 \
-    +r_indirect_specular_force_scale 0 \
-    +volume_fog_disable 1 \
-    +volume_fog_clipmaps_enabled 0 \
-    +sc_disable_spotlight_shadows 1 \
-    +vr_fidelity_level_spew 0 \
-    +r_texture_stream_mip_bias 0 \
     +snd_mixahead 0.050 \
     -language "$HLVR_LANG" \
     -textlanguage "$HLVR_LANG" \
@@ -1197,5 +1475,5 @@ exec "$PICO_EXEC" "$LD_LINUX" \
     +hlvr_closed_caption_type 1 \
     +cc_lang "$HLVR_LANG" \
     +default_enabled_addons_list "" \
-    +map "$MAP_ARG" \
+    "$@" \
     $EXTRA_ARGS
