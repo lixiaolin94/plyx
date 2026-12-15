@@ -85,3 +85,20 @@ bash tools/verify_device_launchpad.sh                                      # Lib
 bash tools/qa/run_alyx_full_suite.sh --mode phase1 --pure-defaults         # Sandboxed QA suite (Debug APK)
 bash tools/qa/run_alyx_full_suite.sh --mode suite --pure-defaults
 ```
+
+---
+
+## 6. CI & Publishing Releases (`tools/publish_release.sh`)
+
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: Runs offline hygiene linting (`tools/test_lint_repo.py`), C11 unit tests (`test_ipc_host_sim`, `test_pose_math`, `test_alsa_bridge`), shell staging/save tests, and Python visual-QA tests in ~25 seconds on every push/PR.
+- **Release Builds (Local Sign-Off → GitHub Releases)**: Because Release APKs depend on ~2.5 GB of pinned cross-toolchains (NDK r29, Rust, Zig, Mesa Turnip, Ubuntu arm64 sysroot) and require physical PICO Space Pro sign-off, build locally (~15 s incremental) and publish via `tools/publish_release.sh`.
+- **Canonical Changelog**: **GitHub Releases** serves as the single source of truth for per-version release notes (auto-generated from Conventional Commits by `tools/publish_release.sh` and directly consumable by GitHub Pages via the Releases API — no duplicate `CHANGELOG.md` is kept in git).
+
+```bash
+# Dry-run all 5 release gates + preview auto-generated changelog notes
+bash tools/publish_release.sh --dry-run
+
+# Rebuild + verify + publish v<VERSION_NAME> to GitHub Releases (requires authenticated `gh`)
+bash tools/publish_release.sh --build --publish
+```
+

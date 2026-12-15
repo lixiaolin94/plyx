@@ -1,0 +1,66 @@
+name: PLyx Offline Verification CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint + C/Shell/Python Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies (visual shimmer/MTF QA)
+        run: python3 -m pip install --disable-pip-version-check numpy pillow
+
+      - name: Run 12-rule repository linter dual-state proof
+        run: python3 tools/test_lint_repo.py
+
+      - name: Build and run C11 IPC host simulator unit test
+        run: |
+          cc -O2 -Wall -Wextra -Iandroid/ipc \
+            android/tests/test_ipc_host_sim.c \
+            android/ipc/pico_xr_ipc.c \
+            android/ipc/pico_pose_math.c \
+            android/ipc/pico_hand_skeleton.c \
+            -lm -lpthread -o /tmp/test_ipc_host_sim
+          /tmp/test_ipc_host_sim
+
+      - name: Build and run C11 pose math & homography unit test
+        run: |
+          cc -O2 -Wall -Wextra -Iandroid/ipc \
+            android/tests/test_pose_math.c \
+            android/ipc/pico_pose_math.c \
+            -lm -o /tmp/test_pose_math
+          /tmp/test_pose_math
+
+      - name: Build and run C11 ALSA-to-AAudio ring bridge unit test
+        run: |
+          cc -O2 -Wall -Wextra -Iandroid/ipc \
+            android/audio_shim/test_alsa_bridge.c \
+            android/audio_shim/pico_alsa_bridge.c \
+            android/ipc/pico_xr_ipc.c \
+            -lm -lpthread -o /tmp/test_alsa_bridge
+          /tmp/test_alsa_bridge
+
+      - name: Run save-migration and Valve binary staging shell tests
+        run: |
+          sh android/tests/test_save_migration.sh
+          sh android/tests/test_valve_bin_sync.sh
+
+      - name: Run deterministic visual shimmer & MTF analyzer tests
+        run: python3 tools/qa/test_visual_shimmer_mtf.py
