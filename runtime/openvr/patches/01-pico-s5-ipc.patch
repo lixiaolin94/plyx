@@ -450,7 +450,7 @@ index 1590702..887c76d 100644
          }
      }
 diff --git a/src/compositor.rs b/src/compositor.rs
-index 52f0729..ce161fa 100644
+index 52f0729..37a6d1b 100644
 --- a/src/compositor.rs
 +++ b/src/compositor.rs
 @@ -15,7 +15,7 @@ use openxr as xr;
@@ -462,7 +462,7 @@ index 52f0729..ce161fa 100644
  };
  use std::time::Instant;
  use std::{ffi::c_char, ops::Deref};
-@@ -23,6 +23,133 @@ use std::{ffi::c_char, ops::Deref};
+@@ -23,6 +23,252 @@ use std::{ffi::c_char, ops::Deref};
  #[derive(Default)]
  pub struct CompositorSessionData(Mutex<Option<DynFrameController>>);
  
@@ -511,8 +511,8 @@ index 52f0729..ce161fa 100644
 +    }
 +}
 +
-+/// Per-second PERF bucket (`[xrizer] PERF`) for `bench/tools/opus_recompute.py`
-+/// and `bench/analyze_s5_suite.py`:
++/// Per-second PERF telemetry bucket for tools/qa/telemetry_recompute.py
++/// and tools/qa/analyze_suite.py:
 +///   - `frame_ms`: mean WaitGetPoses->WaitGetPoses interval in the bucket
 +///   - `worst_ms`: max WaitGetPoses->WaitGetPoses interval in the bucket
 +///   - `host_wait_ms`: mean time blocked inside WaitGetPoses
@@ -527,11 +527,28 @@ index 52f0729..ce161fa 100644
 +    sum_wait_ms: f64,
 +    worst_ms: f64,
 +    bucket_start_host_seq: u64,
++    vsync_steps_sum: u32,
++    first_sim_pred_id: Option<u32>,
++    last_sim_pred_id: Option<u32>,
 +}
 +
 +impl PerfBucket {
 +    fn record_delivered(&mut self) {
 +        self.delivered = self.delivered.saturating_add(1);
++    }
++
++    fn record_vsync_steps(&mut self, steps: u32) {
++        self.vsync_steps_sum = self.vsync_steps_sum.saturating_add(steps);
++    }
++
++    fn record_sim_pred_id(&mut self, id: u32) {
++        if id == 0 {
++            return;
++        }
++        if self.first_sim_pred_id.is_none() {
++            self.first_sim_pred_id = Some(id);
++        }
++        self.last_sim_pred_id = Some(id);
 +    }
 +
 +    fn record_wait_get_poses(
@@ -576,9 +593,18 @@ index 52f0729..ce161fa 100644
 +        let avg_wait_ms = self.sum_wait_ms / n;
 +        let avg_engine_ms = (avg_frame_ms - avg_wait_ms).max(0.0);
 +        let worst_ms = self.worst_ms;
++        let vsync_hz = if self.vsync_steps_sum > 0 {
++            (self.vsync_steps_sum as f64) / elapsed_s
++        } else {
++            loop_hz
++        };
++        let sim_hz = match (self.first_sim_pred_id, self.last_sim_pred_id) {
++            (Some(a), Some(b)) if b >= a => (b.wrapping_sub(a) as f64) / elapsed_s,
++            _ => 0.0,
++        };
 +
 +        let line = format!(
-+            "[xrizer] PERF loop_hz={loop_hz:.1} delivered_fps={delivered_fps:.1} dropped_fps={dropped_fps:.1} frame_ms={avg_frame_ms:.1} worst_ms={worst_ms:.1} | host_wait_ms={avg_wait_ms:.1} engine_ms={avg_engine_ms:.1}"
++            "[xrizer] PERF loop_hz={loop_hz:.1} delivered_fps={delivered_fps:.1} dropped_fps={dropped_fps:.1} frame_ms={avg_frame_ms:.1} worst_ms={worst_ms:.1} | host_wait_ms={avg_wait_ms:.1} engine_ms={avg_engine_ms:.1} vsync_hz={vsync_hz:.1} sim_hz={sim_hz:.1}"
 +        );
 +
 +        self.bucket_start = Some(t_exit);
@@ -588,15 +614,108 @@ index 52f0729..ce161fa 100644
 +        self.sum_wait_ms = 0.0;
 +        self.worst_ms = 0.0;
 +        self.bucket_start_host_seq = host_seq;
++        self.vsync_steps_sum = 0;
++        self.first_sim_pred_id = self.last_sim_pred_id;
 +
 +        Some(line)
++    }
++}
++
++/// Hardware display-time VSync clock for OpenVR pose prediction IDs and frame indices.
++///
++/// Tracks OpenXR `predicted_display_time_ns` deltas with an exact signed telescoping residual
++/// so `GetLastPosePredictionIDs` advances by the true elapsed display VSync count even when
++/// `xrWaitFrame` is GPU-throttled (`host_fps == guest_fps < refresh_hz`).
++#[derive(Default, Debug, Clone)]
++pub(crate) struct VsyncClock {
++    last_host_seq: u64,
++    last_display_ns: i64,
++    last_instant: Option<Instant>,
++    residual_ns: i64,
++    pred_id: u32,
++    last_steps: u32,
++}
++
++impl VsyncClock {
++    pub(crate) fn advance(
++        &mut self,
++        host_seq: u64,
++        predicted_display_time_ns: i64,
++        predicted_display_period_ns: i64,
++        refresh_rate_hz_x100: u32,
++        now: Instant,
++    ) -> (u32, u32) {
++        let period_ns: i64 = if (5_000_000..=50_000_000).contains(&predicted_display_period_ns) {
++            predicted_display_period_ns
++        } else if refresh_rate_hz_x100 >= 2000 {
++            ((100_000_000_000.0_f64) / (refresh_rate_hz_x100 as f64)).round() as i64
++        } else {
++            13_888_889
++        };
++
++        if host_seq == 0 {
++            self.pred_id = self.pred_id.wrapping_add(1).max(1);
++            self.last_steps = 1;
++            self.last_instant = Some(now);
++            return (self.pred_id, 1);
++        }
++
++        if host_seq == self.last_host_seq && self.pred_id != 0 {
++            let elapsed_ns = self
++                .last_instant
++                .map(|t| now.saturating_duration_since(t).as_nanos())
++                .unwrap_or(0);
++            if elapsed_ns < (period_ns as u128 / 2) {
++                return (self.pred_id, 0);
++            }
++            self.pred_id = self.pred_id.wrapping_add(1).max(1);
++            self.last_steps = 1;
++            self.residual_ns = 0;
++            self.last_instant = Some(now);
++            return (self.pred_id, 1);
++        }
++
++        let dt_ns: i64 = if self.last_display_ns > 0
++            && predicted_display_time_ns > self.last_display_ns
++        {
++            predicted_display_time_ns - self.last_display_ns
++        } else if let Some(prev_t) = self.last_instant {
++            now.saturating_duration_since(prev_t)
++                .as_nanos()
++                .min(i64::MAX as u128) as i64
++        } else {
++            period_ns
++        };
++
++        let steps: u32 = if dt_ns > 500_000_000 {
++            self.residual_ns = 0;
++            1
++        } else {
++            let total = dt_ns + self.residual_ns;
++            let steps_i64 = if total <= period_ns {
++                1
++            } else {
++                ((total + period_ns / 2) / period_ns).clamp(1, 36)
++            };
++            self.residual_ns = (total - steps_i64 * period_ns).clamp(-2 * period_ns, 2 * period_ns);
++            steps_i64 as u32
++        };
++
++        self.last_host_seq = host_seq;
++        if predicted_display_time_ns > 0 {
++            self.last_display_ns = predicted_display_time_ns;
++        }
++        self.last_instant = Some(now);
++        self.pred_id = self.pred_id.wrapping_add(steps).max(1);
++        self.last_steps = steps;
++        (self.pred_id, steps)
 +    }
 +}
 +
  #[derive(macros::InterfaceImpl)]
  #[interface = "IVRCompositor"]
  #[versions(
-@@ -35,6 +162,24 @@ pub struct Compositor {
+@@ -35,6 +281,26 @@ pub struct Compositor {
      system: Injected<System>,
      /// Stores the backend data in between session restarts.
      tmp_backend: Mutex<Option<AnyTempBackendData>>,
@@ -616,12 +735,51 @@ index 52f0729..ce161fa 100644
 +    timing_ring: Mutex<FrameTimingRing>,
 +    /// Per-second `[xrizer] PERF` telemetry bucket (D-S5-2).
 +    perf_bucket: Mutex<PerfBucket>,
++    /// Display-time VSync prediction clock for `GetLastPosePredictionIDs` / `GetFrameTiming`.
++    vsync_clock: Mutex<VsyncClock>,
 +    /// Emits `[xrizer] Submit eye 0` once for `bench/analyze_run.py` `first_submit_line`.
 +    first_submit_logged: Once,
      overlays: Injected<OverlayMan>,
      metrics: FrameMetrics,
      timing_mode: Mutex<vr::EVRCompositorTimingMode>,
-@@ -87,6 +232,15 @@ impl Compositor {
+@@ -70,7 +336,36 @@ impl FrameState {
+ struct FrameMetrics {
+     system_start: Instant,
+     index: AtomicU32,
++    last_num_presents: AtomicU32,
+     time: AtomicF64,
++    last_render_ms: AtomicF64,
++    last_wgp_exit: Mutex<Option<Instant>>,
++}
++
++#[inline]
++fn compute_effective_render_ms(
++    active_ms: f64,
++    full_ms: f64,
++    host_gpu_us: u32,
++    vsync_steps: u32,
++) -> Option<f64> {
++    let raw_ms = if host_gpu_us >= 500 {
++        let gpu_ms = (host_gpu_us as f64) / 1000.0;
++        if vsync_steps > 1 {
++            gpu_ms.max(full_ms)
++        } else {
++            gpu_ms
++        }
++    } else if vsync_steps > 1 {
++        full_ms.max(active_ms)
++    } else {
++        active_ms
++    };
++    if (0.5..=100.0).contains(&raw_ms) {
++        Some(raw_ms.clamp(1.0, 50.0))
++    } else {
++        None
++    }
+ }
+ 
+ struct TempBackendData<G: GraphicsBackend> {
+@@ -87,11 +382,24 @@ impl Compositor {
              input: injector.inject(),
              system: injector.inject(),
              tmp_backend: Mutex::default(),
@@ -633,11 +791,20 @@ index 52f0729..ce161fa 100644
 +            pose_ring: Mutex::default(),
 +            timing_ring: Mutex::default(),
 +            perf_bucket: Mutex::default(),
++            vsync_clock: Mutex::default(),
 +            first_submit_logged: Once::new(),
              overlays: injector.inject(),
              metrics: FrameMetrics {
                  system_start: Instant::now(),
-@@ -99,6 +253,17 @@ impl Compositor {
+                 index: 0.into(),
++                last_num_presents: 1.into(),
+                 time: 0.0.into(),
++                last_render_ms: 9.0.into(),
++                last_wgp_exit: Mutex::new(None),
+             },
+             timing_mode: vr::EVRCompositorTimingMode::Implicit.into(),
+             frame_state: FrameState::Submitted.into(),
+@@ -99,6 +407,49 @@ impl Compositor {
          }
      }
  
@@ -652,10 +819,42 @@ index 52f0729..ce161fa 100644
 +    #[cfg(not(feature = "pico_s4_ipc"))]
 +    fn set_pico_loading_flag(&self, _loading: bool) {}
 +
++    fn advance_vsync_clock_for_wgp(&self, now: Instant) -> (u32, u32) {
++        let (pred_id, steps) = {
++            let mut clk = self.vsync_clock.lock().unwrap();
++            #[cfg(feature = "pico_s4_ipc")]
++            {
++                if let Some(rt) = self.openxr.pico_runtime() {
++                    let fs = rt.client.latest_frame();
++                    clk.advance(
++                        fs.frame_seq,
++                        fs.predicted_display_time_ns,
++                        fs.predicted_display_period_ns,
++                        fs.refresh_rate_hz_x100,
++                        now,
++                    )
++                } else {
++                    clk.advance(0, 0, 13_888_889, 7200, now)
++                }
++            }
++            #[cfg(not(feature = "pico_s4_ipc"))]
++            {
++                clk.advance(0, 0, 13_888_889, 7200, now)
++            }
++        };
++        self.metrics.index.store(pred_id, Ordering::Relaxed);
++        if steps > 0 {
++            self.metrics
++                .last_num_presents
++                .store(steps, Ordering::Relaxed);
++        }
++        (pred_id, steps)
++    }
++
      fn maybe_wait_frame(&self, session_data: &SessionData) {
          tracy_span!();
          let mut frame_lock = { session_data.comp_data.0.lock().unwrap() };
-@@ -107,6 +272,22 @@ impl Compositor {
+@@ -107,6 +458,22 @@ impl Compositor {
              .unwrap()
              .advance_to(FrameState::Waited);
          let Some(ctrl) = frame_lock.as_mut() else {
@@ -678,7 +877,7 @@ index 52f0729..ce161fa 100644
              debug!("no frame controller - not starting frame");
              return;
          };
-@@ -155,9 +336,25 @@ impl Compositor {
+@@ -155,9 +522,25 @@ impl Compositor {
          texture: &vr::Texture_t,
          bounds: vr::VRTextureBounds_t,
      ) -> Result<(), vr::EVRCompositorError> {
@@ -705,7 +904,7 @@ index 52f0729..ce161fa 100644
          #[macros::any_graphics(SupportedBackend)]
          fn swapchain_info<G: GraphicsBackend>(
              backend: G,
-@@ -306,26 +503,60 @@ impl openxr_data::Compositor for Compositor {
+@@ -306,26 +689,66 @@ impl openxr_data::Compositor for Compositor {
  impl vr::IVRCompositor029_Interface for Compositor {
      fn GetPosesForFrame(
          &self,
@@ -717,6 +916,12 @@ index 52f0729..ce161fa 100644
 +        unPoseArrayCount: u32,
      ) -> vr::EVRCompositorError {
 -        todo!()
++        if unPosePredictionID > 0 {
++            self.perf_bucket
++                .lock()
++                .unwrap()
++                .record_sim_pred_id(unPosePredictionID);
++        }
 +        if pPoseArray.is_null() || unPoseArrayCount == 0 {
 +            return vr::EVRCompositorError::RequestFailed;
 +        }
@@ -776,7 +981,7 @@ index 52f0729..ce161fa 100644
          false
      }
      fn ClearStageOverride(&self) {}
-@@ -336,17 +567,16 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -336,17 +759,16 @@ impl vr::IVRCompositor029_Interface for Compositor {
          _pRenderSettings: *const vr::Compositor_StageRenderSettings,
          _nSizeOfRenderSettings: u32,
      ) -> vr::EVRCompositorError {
@@ -796,7 +1001,7 @@ index 52f0729..ce161fa 100644
      }
      fn SubmitExplicitTimingData(&self) -> vr::EVRCompositorError {
          if *self.timing_mode.lock().unwrap() == vr::EVRCompositorTimingMode::Implicit {
-@@ -396,18 +626,14 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -396,18 +818,14 @@ impl vr::IVRCompositor029_Interface for Compositor {
          fill_vk_extensions_buffer(exts, buffer, buffer_size)
      }
  
@@ -818,7 +1023,7 @@ index 52f0729..ce161fa 100644
      }
      fn GetMirrorTextureGL(
          &self,
-@@ -415,21 +641,26 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -415,21 +833,26 @@ impl vr::IVRCompositor029_Interface for Compositor {
          _pglTextureId: *mut vr::glUInt_t,
          _pglSharedTextureHandle: *mut vr::glSharedTextureHandle_t,
      ) -> vr::EVRCompositorError {
@@ -850,7 +1055,7 @@ index 52f0729..ce161fa 100644
          #[macros::any_graphics(DynFrameController)]
          fn set_suspend_render<G: GraphicsBackend + 'static>(
              ctrl: &mut FrameController<G>,
-@@ -448,28 +679,17 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -448,28 +871,17 @@ impl vr::IVRCompositor029_Interface for Compositor {
              .iter_mut()
              .for_each(|ctrl| ctrl.with_any_graphics_mut::<set_suspend_render>(bSuspend));
      }
@@ -885,7 +1090,7 @@ index 52f0729..ce161fa 100644
      fn CanRenderScene(&self) -> bool {
          true
      }
-@@ -477,21 +697,21 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -477,21 +889,21 @@ impl vr::IVRCompositor029_Interface for Compositor {
          0
      }
      fn GetCurrentSceneFocusProcess(&self) -> u32 {
@@ -915,7 +1120,7 @@ index 52f0729..ce161fa 100644
          if let Some(overlays) = self.overlays.get() {
              overlays.clear_skybox();
          }
-@@ -509,6 +729,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -509,6 +921,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
          }
          match unTextureCount {
              1..=2 => {
@@ -926,7 +1131,7 @@ index 52f0729..ce161fa 100644
                  if !self
                      .openxr
                      .enabled_extensions
-@@ -520,6 +744,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -520,6 +936,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
                  log::debug!("Setting new equirect skybox");
              }
              6 => {
@@ -937,7 +1142,7 @@ index 52f0729..ce161fa 100644
                  log::debug!("Setting new box skybox");
              }
              _ => {
-@@ -536,9 +764,22 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -536,9 +956,22 @@ impl vr::IVRCompositor029_Interface for Compositor {
          }
      }
      fn GetCurrentGridAlpha(&self) -> f32 {
@@ -961,7 +1166,7 @@ index 52f0729..ce161fa 100644
          #[macros::any_graphics(DynFrameController)]
          fn set_fade_grid<G: GraphicsBackend + 'static>(
              ctrl: &mut FrameController<G>,
-@@ -558,7 +799,12 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -558,7 +991,12 @@ impl vr::IVRCompositor029_Interface for Compositor {
              .for_each(|ctrl| ctrl.with_any_graphics_mut::<set_fade_grid>(bFadeGridIn));
      }
      fn GetCurrentFadeColor(&self, _bBackground: bool) -> vr::HmdColor_t {
@@ -975,7 +1180,7 @@ index 52f0729..ce161fa 100644
      }
      fn FadeToColor(
          &self,
-@@ -569,23 +815,44 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -569,23 +1007,44 @@ impl vr::IVRCompositor029_Interface for Compositor {
          _fAlpha: f32,
          _bBackground: bool,
      ) {
@@ -1030,7 +1235,7 @@ index 52f0729..ce161fa 100644
          if timing.is_null() || !timing.is_aligned() {
              return false;
          }
-@@ -600,8 +867,20 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -600,8 +1059,20 @@ impl vr::IVRCompositor029_Interface for Compositor {
          {
              return false;
          }
@@ -1052,16 +1257,31 @@ index 52f0729..ce161fa 100644
          // (to us) size, because that would be Undefined Behavior.
          macro_rules! set {
              ($member:ident, $value:expr) => {{
-@@ -611,8 +890,6 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -611,16 +1082,16 @@ impl vr::IVRCompositor029_Interface for Compositor {
          }
  
          unsafe {
 -            // TODO: These values are copy/pasted from OpenComposite, determine if real values are
 -            // necessary/better
++            let n_pres = self.metrics.last_num_presents.load(Ordering::Relaxed).max(1);
++            let render_ms = (self.metrics.last_render_ms.load() as f32).clamp(1.0, 50.0);
              set!(m_nFrameIndex, self.metrics.index.load(Ordering::Relaxed));
-             set!(m_nNumFramePresents, 1);
-             set!(m_nNumMisPresented, 0);
-@@ -628,7 +905,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+-            set!(m_nNumFramePresents, 1);
+-            set!(m_nNumMisPresented, 0);
++            set!(m_nNumFramePresents, n_pres);
++            set!(m_nNumMisPresented, n_pres.saturating_sub(1));
+             set!(m_nReprojectionFlags, 0);
+             set!(m_flSystemTimeInSeconds, self.metrics.time.load());
+-            set!(m_flPreSubmitGpuMs, 8.0);
+-            set!(m_flPostSubmitGpuMs, 1.0);
+-            set!(m_flTotalRenderGpuMs, 9.0);
++            set!(m_flPreSubmitGpuMs, render_ms * 0.90);
++            set!(m_flPostSubmitGpuMs, render_ms * 0.10);
++            set!(m_flTotalRenderGpuMs, render_ms);
+ 
+             set!(m_flCompositorRenderGpuMs, 1.5);
+             set!(m_flCompositorRenderCpuMs, 3.0);
+@@ -628,7 +1099,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
  
              set!(
                  m_flClientFrameIntervalMs,
@@ -1070,7 +1290,7 @@ index 52f0729..ce161fa 100644
              );
              set!(m_flPresentCallCpuMs, 0.0);
              set!(m_flWaitForPresentCpuMs, 0.0);
-@@ -636,7 +913,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -636,7 +1107,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
  
              set!(m_flWaitGetPosesCalledMs, 0.0);
              set!(m_flNewPosesReadyMs, 0.0);
@@ -1079,7 +1299,7 @@ index 52f0729..ce161fa 100644
              set!(m_flCompositorUpdateStartMs, 0.0);
              set!(m_flCompositorUpdateEndMs, 0.0);
              set!(m_flCompositorRenderStartMs, 0.0);
-@@ -652,7 +929,8 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -652,7 +1123,8 @@ impl vr::IVRCompositor029_Interface for Compositor {
              system: &System,
              display_time: xr::Time,
              overlays: Option<&OverlayMan>,
@@ -1089,7 +1309,7 @@ index 52f0729..ce161fa 100644
              for<'b> &'b crate::overlay::AnySwapchainMap:
                  TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
          {
-@@ -675,51 +953,128 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -675,51 +1147,153 @@ impl vr::IVRCompositor029_Interface for Compositor {
          let display_time = self.openxr.display_time.get();
          let overlays = self.overlays.get();
  
@@ -1132,19 +1352,44 @@ index 52f0729..ce161fa 100644
 -        self.metrics
 -            .time
 -            .store(self.metrics.system_start.elapsed().as_secs_f64());
-+        let new_index = self.metrics.index.fetch_add(1, Ordering::Relaxed) + 1;
++        let (new_index, elapsed_vsyncs): (u32, u32) = {
++            #[cfg(feature = "pico_s4_ipc")]
++            {
++                if self.openxr.pico_runtime().is_some() {
++                    let presents = self.metrics.last_num_presents.load(Ordering::Relaxed).max(1);
++                    let cur = self.metrics.index.load(Ordering::Relaxed);
++                    let idx = if cur > 0 {
++                        cur
++                    } else {
++                        self.metrics.index.fetch_add(1, Ordering::Relaxed) + 1
++                    };
++                    (idx, presents)
++                } else {
++                    let idx = self.metrics.index.fetch_add(1, Ordering::Relaxed) + 1;
++                    self.metrics.last_num_presents.store(1, Ordering::Relaxed);
++                    (idx, 1)
++                }
++            }
++            #[cfg(not(feature = "pico_s4_ipc"))]
++            {
++                let idx = self.metrics.index.fetch_add(1, Ordering::Relaxed) + 1;
++                self.metrics.last_num_presents.store(1, Ordering::Relaxed);
++                (idx, 1)
++            }
++        };
 +        let now_secs = self.metrics.system_start.elapsed().as_secs_f64();
 +        self.metrics.time.store(now_secs);
++        let render_ms = (self.metrics.last_render_ms.load() as f32).clamp(1.0, 50.0);
 +        let mut snapshot = vr::Compositor_FrameTiming {
 +            m_nSize: std::mem::size_of::<vr::Compositor_FrameTiming>() as u32,
 +            m_nFrameIndex: new_index,
-+            m_nNumFramePresents: 1,
-+            m_nNumMisPresented: 0,
++            m_nNumFramePresents: elapsed_vsyncs,
++            m_nNumMisPresented: elapsed_vsyncs.saturating_sub(1),
 +            m_nReprojectionFlags: 0,
 +            m_flSystemTimeInSeconds: now_secs,
-+            m_flPreSubmitGpuMs: 8.0,
-+            m_flPostSubmitGpuMs: 1.0,
-+            m_flTotalRenderGpuMs: 9.0,
++            m_flPreSubmitGpuMs: render_ms * 0.90,
++            m_flPostSubmitGpuMs: render_ms * 0.10,
++            m_flTotalRenderGpuMs: render_ms,
 +            m_flCompositorRenderGpuMs: 1.5,
 +            m_flCompositorRenderCpuMs: 2.0,
 +            m_flCompositorIdleCpuMs: 0.1,
@@ -1234,7 +1479,7 @@ index 52f0729..ce161fa 100644
          vr::EVRCompositorError::IncompatibleVersion
      }
  
-@@ -744,7 +1099,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -744,7 +1318,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
              return vr::EVRCompositorError::InvalidBounds;
          }
  
@@ -1243,7 +1488,7 @@ index 52f0729..ce161fa 100644
              return vr::EVRCompositorError::InvalidTexture;
          };
  
-@@ -752,6 +1107,17 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -752,6 +1326,17 @@ impl vr::IVRCompositor029_Interface for Compositor {
              return vr::EVRCompositorError::DoNotHaveFocus;
          }
  
@@ -1261,7 +1506,7 @@ index 52f0729..ce161fa 100644
          let mut session_lock = self.openxr.session_data.get();
          let mut frame_lock = session_lock.comp_data.0.lock().unwrap();
  
-@@ -772,6 +1138,62 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -772,6 +1357,62 @@ impl vr::IVRCompositor029_Interface for Compositor {
              }
          };
  
@@ -1324,7 +1569,7 @@ index 52f0729..ce161fa 100644
          #[macros::any_graphics(DynFrameController)]
          fn submit<G: GraphicsBackend + 'static>(
              ctrl: &mut FrameController<G>,
-@@ -807,6 +1229,11 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -807,6 +1448,11 @@ impl vr::IVRCompositor029_Interface for Compositor {
          )) {
              return e;
          }
@@ -1336,7 +1581,7 @@ index 52f0729..ce161fa 100644
          vr::EVRCompositorError::None
      }
  
-@@ -875,6 +1302,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -875,6 +1521,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
          game_pose_count: u32,
      ) -> vr::EVRCompositorError {
          tracy_span!("WaitGetPoses impl");
@@ -1344,11 +1589,13 @@ index 52f0729..ce161fa 100644
          // This should be called every frame - we must regularly poll events
          self.openxr.poll_events();
          self.focused.call_once(|| {});
-@@ -907,12 +1335,51 @@ impl vr::IVRCompositor029_Interface for Compositor {
+@@ -907,12 +1554,59 @@ impl vr::IVRCompositor029_Interface for Compositor {
              input.frame_start_update();
          }
  
 -        self.GetLastPoses(
++        let (pred_id, vsync_steps) = self.advance_vsync_clock_for_wgp(Instant::now());
++
 +        let ret = self.GetLastPoses(
              render_pose_array,
              render_pose_count,
@@ -1356,21 +1603,11 @@ index 52f0729..ce161fa 100644
              game_pose_count,
 -        )
 +        );
-+        // Record pose snapshot in 16-entry ring keyed by prediction ID (host frame_seq or index)
++        // Record pose snapshot in 16-entry ring keyed by display-time VSync prediction ID
 +        if ret == vr::EVRCompositorError::None
 +            && !render_pose_array.is_null()
 +            && render_pose_count > 0
 +        {
-+            #[cfg(feature = "pico_s4_ipc")]
-+            let pred_id = self
-+                .openxr
-+                .pico_runtime()
-+                .map(|rt| rt.client.latest_frame().frame_seq as u32)
-+                .filter(|&seq| seq != 0)
-+                .unwrap_or_else(|| self.metrics.index.load(Ordering::Relaxed) + 1);
-+            #[cfg(not(feature = "pico_s4_ipc"))]
-+            let pred_id = self.metrics.index.load(Ordering::Relaxed) + 1;
-+
 +            let poses = unsafe {
 +                std::slice::from_raw_parts(render_pose_array, render_pose_count as usize)
 +            };
@@ -1379,26 +1616,42 @@ index 52f0729..ce161fa 100644
 +
 +        let wgp_exit = Instant::now();
 +        #[cfg(feature = "pico_s4_ipc")]
-+        let host_seq = self
++        let (host_seq, host_gpu_us) = self
 +            .openxr
 +            .pico_runtime()
-+            .map(|rt| rt.client.latest_frame().frame_seq)
-+            .unwrap_or(0);
++            .map(|rt| {
++                let fs = rt.client.latest_frame();
++                (fs.frame_seq, fs.last_gpu_us)
++            })
++            .unwrap_or((0, 0));
 +        #[cfg(not(feature = "pico_s4_ipc"))]
-+        let host_seq = 0u64;
-+        if let Some(line) = self
-+            .perf_bucket
-+            .lock()
-+            .unwrap()
-+            .record_wait_get_poses(wgp_enter, wgp_exit, host_seq)
-+        {
++        let (host_seq, host_gpu_us) = (0u64, 0u32);
++        if vsync_steps > 0 {
++            let mut prev_guard = self.metrics.last_wgp_exit.lock().unwrap();
++            if let Some(prev_exit) = *prev_guard {
++                let active_ms = wgp_enter.saturating_duration_since(prev_exit).as_secs_f64() * 1000.0;
++                let full_ms = wgp_exit.saturating_duration_since(prev_exit).as_secs_f64() * 1000.0;
++                if let Some(eff_ms) =
++                    compute_effective_render_ms(active_ms, full_ms, host_gpu_us, vsync_steps)
++                {
++                    self.metrics.last_render_ms.store(eff_ms);
++                }
++            }
++            *prev_guard = Some(wgp_exit);
++        }
++        let perf_line = {
++            let mut pb = self.perf_bucket.lock().unwrap();
++            pb.record_vsync_steps(vsync_steps);
++            pb.record_wait_get_poses(wgp_enter, wgp_exit, host_seq)
++        };
++        if let Some(line) = perf_line {
 +            eprintln!("{line}");
 +        }
 +        ret
      }
  
      fn GetTrackingSpace(&self) -> vr::ETrackingUniverseOrigin {
-@@ -962,10 +1429,10 @@ impl vr::IVRCompositor015On016 for Compositor {
+@@ -962,10 +1656,10 @@ impl vr::IVRCompositor015On016 for Compositor {
          _dest_file_name: *const std::ffi::c_char,
          _vr_dest_file_name: *const std::ffi::c_char,
      ) -> vr::EVRCompositorError {
@@ -1411,7 +1664,7 @@ index 52f0729..ce161fa 100644
      }
  }
  
-@@ -1290,7 +1757,8 @@ impl<G: GraphicsBackend> FrameController<G> {
+@@ -1290,7 +1984,8 @@ impl<G: GraphicsBackend> FrameController<G> {
          system: &System,
          display_time: xr::Time,
          overlays: Option<&OverlayMan>,
@@ -1421,7 +1674,7 @@ index 52f0729..ce161fa 100644
          for<'b> &'b crate::overlay::AnySwapchainMap:
              TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
      {
-@@ -1366,7 +1834,10 @@ impl<G: GraphicsBackend> FrameController<G> {
+@@ -1366,7 +2061,10 @@ impl<G: GraphicsBackend> FrameController<G> {
          }
          let overlay_layers;
          if let Some(overlay_man) = overlays {
@@ -1433,7 +1686,7 @@ index 52f0729..ce161fa 100644
              layers.extend(overlay_layers.iter().map(Deref::deref));
          }
  
-@@ -1375,6 +1846,7 @@ impl<G: GraphicsBackend> FrameController<G> {
+@@ -1375,6 +2073,7 @@ impl<G: GraphicsBackend> FrameController<G> {
              .unwrap();
  
          trace!("frame submitted");
@@ -1441,7 +1694,7 @@ index 52f0729..ce161fa 100644
      }
  }
  
-@@ -2013,4 +2485,62 @@ mod tests {
+@@ -2013,4 +2712,216 @@ mod tests {
          f.comp.PostPresentHandoff();
          f.check_frame_state(fakexr::FrameState::Ended);
      }
@@ -1503,6 +1756,160 @@ index 52f0729..ce161fa 100644
 +        assert!(kv["delivered_fps"] > 65.0 && kv["delivered_fps"] <= 72.0, "line={line}");
 +        assert!(kv["dropped_fps"] >= 1.5 && kv["dropped_fps"] <= 2.5, "line={line}");
 +    }
++
++    #[test]
++    fn vsync_clock_locked_72hz_with_jitter() {
++        use std::time::Duration;
++        let mut clk = VsyncClock::default();
++        let period_ns: i64 = 13_888_889;
++        let t0 = Instant::now();
++        let mut disp_ns: i64 = 1_000_000_000;
++        let mut total_steps: u32 = 0;
++
++        // First frame establishes baseline
++        let (id0, s0) = clk.advance(1, disp_ns, period_ns, 7200, t0);
++        assert_eq!(s0, 1);
++        assert_eq!(id0, 1);
++
++        // 72 frames with alternating +/- 2 ms display-time jitter summing to exact 72 * period_ns
++        for i in 1..=72u64 {
++            let jitter: i64 = if i % 2 == 1 { 2_000_000 } else { -2_000_000 };
++            disp_ns += period_ns + jitter;
++            let now = t0 + Duration::from_nanos((disp_ns - 1_000_000_000) as u64);
++            let (_id, steps) = clk.advance(1 + i, disp_ns, period_ns, 7200, now);
++            assert_eq!(steps, 1, "frame {i} should stay at 1 step under +/-2ms jitter");
++            total_steps += steps;
++        }
++        assert_eq!(total_steps, 72);
++    }
++
++    #[test]
++    fn vsync_clock_single_missed_vsync() {
++        use std::time::Duration;
++        let mut clk = VsyncClock::default();
++        let period_ns: i64 = 13_888_889;
++        let t0 = Instant::now();
++        let disp0: i64 = 10_000_000_000;
++        let (id0, s0) = clk.advance(1, disp0, period_ns, 7200, t0);
++        assert_eq!((id0, s0), (1, 1));
++
++        // 1 missed VSync: 778 ns shy of 2 * period_ns must immediately quantize to 2 steps
++        let disp1 = disp0 + 27_777_000;
++        let (id1, s1) = clk.advance(2, disp1, period_ns, 7200, t0 + Duration::from_micros(27_777));
++        assert_eq!(s1, 2);
++        assert_eq!(id1, 3);
++
++        // Next normal frame recovers exact 0 residual and emits 1 step
++        let disp2 = disp1 + 13_889_667;
++        let (id2, s2) = clk.advance(3, disp2, period_ns, 7200, t0 + Duration::from_micros(41_667));
++        assert_eq!(s2, 1);
++        assert_eq!(id2, 4);
++    }
++
++    #[test]
++    fn vsync_clock_sustained_50fps_catches_up_to_72hz() {
++        use std::time::Duration;
++        let mut clk = VsyncClock::default();
++        let period_ns: i64 = 13_888_889;
++        let t0 = Instant::now();
++        let mut disp_ns: i64 = 5_000_000_000;
++        let (id0, s0) = clk.advance(1, disp_ns, period_ns, 7200, t0);
++        assert_eq!((id0, s0), (1, 1));
++
++        // 50 GPU-throttled frames at 20.0 ms each (1.000 s total wall-clock)
++        let mut total_steps: u32 = 0;
++        for i in 1..=50u64 {
++            disp_ns += 20_000_000;
++            let now = t0 + Duration::from_millis(i * 20);
++            let (_id, steps) = clk.advance(1 + i, disp_ns, period_ns, 7200, now);
++            total_steps += steps;
++        }
++        assert_eq!(
++            total_steps, 72,
++            "50 frames over 1.0s at 72 Hz must produce exactly 72 VSync ticks"
++        );
++        assert_eq!(clk.pred_id, 1 + 72);
++    }
++
++    #[test]
++    fn vsync_clock_duplicate_wgp_and_load_gap() {
++        use std::time::Duration;
++        let mut clk = VsyncClock::default();
++        let period_ns: i64 = 13_888_889;
++        let t0 = Instant::now();
++        let disp0: i64 = 2_000_000_000;
++        let (id0, s0) = clk.advance(10, disp0, period_ns, 7200, t0);
++        assert_eq!((id0, s0), (1, 1));
++
++        // Duplicate WaitGetPoses on same host_seq within 1 ms must not advance
++        let (id_dup, s_dup) = clk.advance(10, disp0, period_ns, 7200, t0 + Duration::from_millis(1));
++        assert_eq!(id_dup, id0);
++        assert_eq!(s_dup, 0);
++
++        // >500 ms map-load gap must clamp to 1 step and reset residual_ns to 0
++        let disp_after_load = disp0 + 1_200_000_000;
++        let (id_load, s_load) = clk.advance(
++            11,
++            disp_after_load,
++            period_ns,
++            7200,
++            t0 + Duration::from_millis(1200),
++        );
++        assert_eq!(s_load, 1);
++        assert_eq!(id_load, 2);
++        assert_eq!(clk.residual_ns, 0);
++    }
++
++    #[test]
++    fn frame_timing_reports_measured_render_ms() {
++        // Verify fallback (host_gpu_us == 0) uses active engine duration on 1-VSync frame
++        assert_eq!(compute_effective_render_ms(8.2, 13.89, 0, 1), Some(8.2));
++        // Verify fallback GPU-throttled 2-VSync overload reports full missed frame duration
++        assert_eq!(compute_effective_render_ms(12.5, 20.1, 0, 2), Some(20.1));
++        // Verify hardware host_gpu_us overrides low CPU submit time (~2.2 ms) on 1-VSync frame
++        assert_eq!(compute_effective_render_ms(2.2, 13.89, 11_200, 1), Some(11.2));
++        // Verify multi-VSync overload still signals max(gpu_ms, full_ms)
++        assert_eq!(compute_effective_render_ms(2.2, 27.8, 12_500, 2), Some(27.8));
++        // Verify upper clamp at 50.0 ms
++        assert_eq!(compute_effective_render_ms(65.0, 70.0, 0, 2), Some(50.0));
++        assert_eq!(compute_effective_render_ms(2.2, 13.89, 60_000, 1), Some(50.0));
++        // Verify lower clamp at 1.0 ms for fast 0.6 ms frames
++        assert_eq!(compute_effective_render_ms(0.6, 13.89, 0, 1), Some(1.0));
++        assert_eq!(compute_effective_render_ms(2.2, 13.89, 600, 1), Some(1.0));
++        // Verify map-load pause (>100 ms) is ignored
++        assert_eq!(compute_effective_render_ms(250.0, 260.0, 0, 1), Option::None);
++
++        // Verify FrameTimingRing preserves pre/post/total render GPU ms splits
++        let mut ring = FrameTimingRing::default();
++        let render_ms: f32 = 16.5;
++        ring.push(vr::Compositor_FrameTiming {
++            m_nSize: std::mem::size_of::<vr::Compositor_FrameTiming>() as u32,
++            m_nFrameIndex: 42,
++            m_nNumFramePresents: 2,
++            m_flPreSubmitGpuMs: render_ms * 0.90,
++            m_flPostSubmitGpuMs: render_ms * 0.10,
++            m_flTotalRenderGpuMs: render_ms,
++            ..Default::default()
++        });
++        let latest = ring.get_frames_ago(0).expect("expected pushed timing");
++        assert_eq!(latest.m_nFrameIndex, 42);
++        assert_eq!(latest.m_nNumFramePresents, 2);
++        assert!((latest.m_flTotalRenderGpuMs - 16.5).abs() < 0.01);
++        assert!((latest.m_flPreSubmitGpuMs - 14.85).abs() < 0.01);
++        assert!((latest.m_flPostSubmitGpuMs - 1.65).abs() < 0.01);
++
++        #[cfg(not(feature = "pico_s4_ipc"))]
++        {
++            let f = Fixture::new();
++            f.comp.metrics.last_render_ms.store(16.5);
++            let mut timing = vr::Compositor_FrameTiming {
++                m_nSize: std::mem::size_of::<vr::Compositor_FrameTiming>() as u32,
++                ..Default::default()
++            };
++            assert!(f.comp.GetFrameTiming(&mut timing, 0));
++            assert!((timing.m_flTotalRenderGpuMs - 16.5).abs() < 0.01);
++        }
++    }
  }
 diff --git a/src/graphics_backends.rs b/src/graphics_backends.rs
 index cbc1b69..f2b1e84 100644
@@ -1562,7 +1969,7 @@ index cbc1b69..f2b1e84 100644
      }
  }
 diff --git a/src/graphics_backends/vulkan.rs b/src/graphics_backends/vulkan.rs
-index 16f69ad..f422015 100644
+index 16f69ad..90d15b1 100644
 --- a/src/graphics_backends/vulkan.rs
 +++ b/src/graphics_backends/vulkan.rs
 @@ -4,9 +4,11 @@ use log::warn;
@@ -1775,7 +2182,7 @@ index 16f69ad..f422015 100644
              }
          }
      }
-@@ -176,12 +215,48 @@ impl GraphicsBackend for VulkanData {
+@@ -176,12 +215,53 @@ impl GraphicsBackend for VulkanData {
              };
  
          let data = self.real_data.as_ref().unwrap();
@@ -1791,7 +2198,7 @@ index 16f69ad..f422015 100644
 +            let game_image = vk::Image::from_raw(texture.m_nImage);
 +            let game_layer = array_data.map(|d| d.m_unArrayIndex).unwrap_or(0);
 +            let game_format = vk::Format::from_raw(texture.m_nFormat as _);
-+            let sync_fd = self.pico_dmabuf.as_ref().and_then(|dmabuf| {
++            let copy_res = self.pico_dmabuf.as_ref().and_then(|dmabuf| {
 +                dmabuf.copy_eye_to_dmabuf(
 +                    image_index,
 +                    eye as usize,
@@ -1804,7 +2211,12 @@ index 16f69ad..f422015 100644
 +                    bounds,
 +                )
 +            });
++            let (sync_fd, out_bounds) = match copy_res {
++                Some((fd, b)) => (fd, b),
++                None => (None, [0.0, 0.0, 1.0, 1.0]),
++            };
 +            if let Some(ref rt) = self.pico_rt {
++                rt.record_eye_bounds(eye as usize, out_bounds);
 +                rt.record_eye_sync_fd(eye as usize, sync_fd);
 +            } else if let Some(fd) = sync_fd
 +                && fd >= 0
@@ -1827,7 +2239,7 @@ index 16f69ad..f422015 100644
          self.record_commands(buf, || unsafe {
              // transition swapchain image to TRANSFER_DST
              let swapchain_res = vk::ImageSubresourceRange {
-@@ -192,7 +267,7 @@ impl GraphicsBackend for VulkanData {
+@@ -192,7 +272,7 @@ impl GraphicsBackend for VulkanData {
                  layer_count: 1,
              };
  
@@ -1836,7 +2248,7 @@ index 16f69ad..f422015 100644
                  buf,
                  vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                  vk::PipelineStageFlags::TRANSFER,
-@@ -240,7 +315,7 @@ impl GraphicsBackend for VulkanData {
+@@ -240,7 +320,7 @@ impl GraphicsBackend for VulkanData {
                  color_space,
              );
              if texture.m_nSampleCount > 1 {
@@ -1845,7 +2257,7 @@ index 16f69ad..f422015 100644
                      buf,
                      game_image,
                      vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-@@ -254,7 +329,7 @@ impl GraphicsBackend for VulkanData {
+@@ -254,7 +334,7 @@ impl GraphicsBackend for VulkanData {
                      y: extent.height as _,
                      z: 1,
                  };
@@ -1854,7 +2266,7 @@ index 16f69ad..f422015 100644
                      buf,
                      game_image,
                      vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-@@ -269,7 +344,7 @@ impl GraphicsBackend for VulkanData {
+@@ -269,7 +349,7 @@ impl GraphicsBackend for VulkanData {
                      vk::Filter::NEAREST,
                  );
              } else {
@@ -1863,7 +2275,7 @@ index 16f69ad..f422015 100644
                      buf,
                      game_image,
                      vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-@@ -286,7 +361,7 @@ impl GraphicsBackend for VulkanData {
+@@ -286,7 +366,7 @@ impl GraphicsBackend for VulkanData {
              }
  
              // transition swapchain image back to OPTIMAL
@@ -1872,7 +2284,7 @@ index 16f69ad..f422015 100644
                  buf,
                  vk::PipelineStageFlags::TRANSFER,
                  vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-@@ -309,6 +384,7 @@ impl GraphicsBackend for VulkanData {
+@@ -309,6 +389,7 @@ impl GraphicsBackend for VulkanData {
              width: extent.width as _,
              height: extent.height as _,
          }
@@ -1880,7 +2292,7 @@ index 16f69ad..f422015 100644
      }
  
      fn copy_overlay_to_swapchain(
-@@ -317,10 +393,21 @@ impl GraphicsBackend for VulkanData {
+@@ -317,10 +398,21 @@ impl GraphicsBackend for VulkanData {
          bounds: vr::VRTextureBounds_t,
          image_index: usize,
      ) -> xr::Extent2Di {
@@ -1904,7 +2316,7 @@ index 16f69ad..f422015 100644
          let rect = vk::Rect2D {
              offset: vk::Offset2D {
                  x: offset.x,
-@@ -341,7 +428,7 @@ impl GraphicsBackend for VulkanData {
+@@ -341,7 +433,7 @@ impl GraphicsBackend for VulkanData {
              }
              None => {
                  self.real_data.as_mut().unwrap().overlay_pipeline = Some(PipelineData::new(
@@ -1913,7 +2325,7 @@ index 16f69ad..f422015 100644
                      vk::Format::from_raw(texture.m_nFormat as _),
                      data.format,
                      texture.m_nSampleCount,
-@@ -354,7 +441,7 @@ impl GraphicsBackend for VulkanData {
+@@ -354,7 +446,7 @@ impl GraphicsBackend for VulkanData {
  
          let swapchain_view = pipeline_data.image_views[image_index];
          let game_view = unsafe {
@@ -1922,7 +2334,7 @@ index 16f69ad..f422015 100644
                  .create_image_view(
                      &vk::ImageViewCreateInfo::default()
                          .image(vk::Image::from_raw(texture.m_nImage))
-@@ -373,7 +460,7 @@ impl GraphicsBackend for VulkanData {
+@@ -373,7 +465,7 @@ impl GraphicsBackend for VulkanData {
                  .unwrap()
          };
          let fb = unsafe {
@@ -1931,7 +2343,7 @@ index 16f69ad..f422015 100644
                  .create_framebuffer(
                      &vk::FramebufferCreateInfo::default()
                          .render_pass(pipeline_data.renderpass)
-@@ -387,7 +474,7 @@ impl GraphicsBackend for VulkanData {
+@@ -387,7 +479,7 @@ impl GraphicsBackend for VulkanData {
          };
  
          unsafe {
@@ -1940,7 +2352,7 @@ index 16f69ad..f422015 100644
                  &[vk::WriteDescriptorSet::default()
                      .dst_set(pipeline_data.set)
                      .dst_binding(0)
-@@ -403,12 +490,12 @@ impl GraphicsBackend for VulkanData {
+@@ -403,12 +495,12 @@ impl GraphicsBackend for VulkanData {
          }
  
          self.record_commands(buf, || unsafe {
@@ -1955,7 +2367,7 @@ index 16f69ad..f422015 100644
                  buf,
                  0,
                  &[vk::Viewport {
-@@ -420,8 +507,8 @@ impl GraphicsBackend for VulkanData {
+@@ -420,8 +512,8 @@ impl GraphicsBackend for VulkanData {
                      max_depth: 0.0,
                  }],
              );
@@ -1966,7 +2378,7 @@ index 16f69ad..f422015 100644
                  buf,
                  vk::PipelineBindPoint::GRAPHICS,
                  pipeline_data.layout,
-@@ -430,14 +517,14 @@ impl GraphicsBackend for VulkanData {
+@@ -430,14 +522,14 @@ impl GraphicsBackend for VulkanData {
                  &[],
              );
              let pc = [bounds.uMin, bounds.uMax, bounds.vMin, bounds.vMax];
@@ -1983,7 +2395,7 @@ index 16f69ad..f422015 100644
                  buf,
                  &vk::RenderPassBeginInfo::default()
                      .render_pass(pipeline_data.renderpass)
-@@ -445,26 +532,57 @@ impl GraphicsBackend for VulkanData {
+@@ -445,26 +537,57 @@ impl GraphicsBackend for VulkanData {
                      .render_area(rect),
                  vk::SubpassContents::INLINE,
              );
@@ -2046,7 +2458,7 @@ index 16f69ad..f422015 100644
                  .begin_command_buffer(
                      buf,
                      &vk::CommandBufferBeginInfo::default()
-@@ -476,9 +594,9 @@ impl VulkanData {
+@@ -476,9 +599,9 @@ impl VulkanData {
          cmds();
  
          unsafe {
@@ -2058,7 +2470,7 @@ index 16f69ad..f422015 100644
                  .queue_submit(
                      self.queue,
                      &[vk::SubmitInfo::default().command_buffers(&[buf])],
-@@ -489,18 +607,24 @@ impl VulkanData {
+@@ -489,18 +612,24 @@ impl VulkanData {
      }
  
      pub fn new(data: &vr::VRVulkanTextureData_t) -> Self {
@@ -2095,7 +2507,7 @@ index 16f69ad..f422015 100644
          };
  
          Self {
-@@ -511,9 +635,14 @@ impl VulkanData {
+@@ -511,9 +640,14 @@ impl VulkanData {
              queue: vk::Queue::from_raw(data.m_pQueue as _),
              queue_family_index: data.m_nQueueFamilyIndex,
              real_data: Default::default(),
@@ -2110,7 +2522,7 @@ index 16f69ad..f422015 100644
      pub fn new_temporary(xr_instance: &xr::Instance, system_id: xr::SystemId) -> Self {
          let entry = new_entry();
  
-@@ -584,17 +713,33 @@ impl VulkanData {
+@@ -584,17 +718,33 @@ impl VulkanData {
          let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
  
          Self {
@@ -2147,7 +2559,7 @@ index 16f69ad..f422015 100644
  struct PipelineData {
      pipeline: vk::Pipeline,
      layout: vk::PipelineLayout,
-@@ -606,6 +751,7 @@ struct PipelineData {
+@@ -606,6 +756,7 @@ struct PipelineData {
      sampler: vk::Sampler,
  }
  
@@ -2155,7 +2567,7 @@ index 16f69ad..f422015 100644
  impl PipelineData {
      fn new(
          device: &ash::Device,
-@@ -870,7 +1016,11 @@ fn get_colorspace_corrected_format(format: vk::Format, color_space: vr::EColorSp
+@@ -870,7 +1021,11 @@ fn get_colorspace_corrected_format(format: vk::Format, color_space: vr::EColorSp
                  format
              }
          },
@@ -4878,10 +5290,10 @@ index dedd568..15540f8 100644
  }
 diff --git a/src/pico_ipc/dmabuf_vk.rs b/src/pico_ipc/dmabuf_vk.rs
 new file mode 100644
-index 0000000..586d033
+index 0000000..ee976bb
 --- /dev/null
 +++ b/src/pico_ipc/dmabuf_vk.rs
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,625 @@
 +//! Turnip Vulkan DMA-BUF import and `sync_file` export on the guest `VkDevice`.
 +//!
 +//! Imports all 6 AHardwareBuffer DMA-BUF fds (3 triple-buffered slots x 2 eyes)
@@ -5242,7 +5654,7 @@ index 0000000..586d033
 +    }
 +
 +    /// Copy/blit/resolve a guest Source 2 `VRVulkanTextureData_t` eye layer into the
-+    /// active DMA-BUF slot and export a `sync_file` fd for host synchronization.
++    /// active DMA-BUF slot and export a `sync_file` fd plus unstretched output bounds.
 +    #[allow(clippy::too_many_arguments)]
 +    pub fn copy_eye_to_dmabuf(
 +        &self,
@@ -5255,7 +5667,7 @@ index 0000000..586d033
 +        src_samples: u32,
 +        src_layer: u32,
 +        bounds: vr::VRTextureBounds_t,
-+    ) -> Option<RawFd> {
++    ) -> Option<(Option<RawFd>, [f32; 4])> {
 +        let slot_idx = slot_idx % PICO_SWAPCHAIN_SLOTS;
 +        if eye >= PICO_EYE_COUNT || src_image == vk::Image::null() || src_width == 0 || src_height == 0
 +        {
@@ -5341,6 +5753,12 @@ index 0000000..586d033
 +            let crop_h = (max_y - min_y).max(1) as u32;
 +            let flip_y = bounds.vMin > bounds.vMax;
 +
++            let out_bounds: [f32; 4];
++            let rgba8_bit_compat = matches!(
++                src_format,
++                vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB
++            );
++
 +            if src_samples > 1 {
 +                let res_w = crop_w.min(dst_w);
 +                let res_h = crop_h.min(dst_h);
@@ -5367,11 +5785,16 @@ index 0000000..586d033
 +                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
 +                    &[resolve],
 +                );
-+            } else if src_format == vk::Format::R8G8B8A8_UNORM
-+                && crop_w == dst_w
-+                && crop_h == dst_h
-+                && !flip_y
-+            {
++                out_bounds = [
++                    0.0,
++                    0.0,
++                    res_w as f32 / dst_w as f32,
++                    res_h as f32 / dst_h as f32,
++                ];
++            } else if rgba8_bit_compat && crop_w <= dst_w && crop_h <= dst_h && !flip_y {
++                // XR-2a: Lossless 32-bit raw bit-copy between R8G8B8A8_SRGB and R8G8B8A8_UNORM
++                // (valid per Vulkan 1.1+ VUID-vkCmdCopyImage-srcImage-01548). Preserves all 256
++                // sRGB shadow steps and avoids non-integer stretch resampling before PICO ATW.
 +                let copy = vk::ImageCopy {
 +                    src_subresource: src_sub,
 +                    src_offset: vk::Offset3D {
@@ -5382,8 +5805,8 @@ index 0000000..586d033
 +                    dst_subresource: dst_sub,
 +                    dst_offset: vk::Offset3D::default(),
 +                    extent: vk::Extent3D {
-+                        width: dst_w,
-+                        height: dst_h,
++                        width: crop_w,
++                        height: crop_h,
 +                        depth: 1,
 +                    },
 +                };
@@ -5395,8 +5818,14 @@ index 0000000..586d033
 +                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
 +                    &[copy],
 +                );
++                out_bounds = [
++                    0.0,
++                    0.0,
++                    crop_w as f32 / dst_w as f32,
++                    crop_h as f32 / dst_h as f32,
++                ];
 +            } else {
-+                // Handles sRGB->UNORM conversion, dynamic resolution bounds, BGRA/FP16, and Y-flip.
++                // Fallback for non-RGBA8 formats (BGRA/FP16), Y-flip, or downscale > dst.
 +                let blit = vk::ImageBlit {
 +                    src_subresource: src_sub,
 +                    src_offsets: [
@@ -5430,6 +5859,7 @@ index 0000000..586d033
 +                    &[blit],
 +                    vk::Filter::LINEAR,
 +                );
++                out_bounds = [0.0, 0.0, 1.0, 1.0];
 +            }
 +
 +            // 2. Flush Turnip caches to RAM & transition to GENERAL before signaling external sync_file
@@ -5480,14 +5910,13 @@ index 0000000..586d033
 +                    .semaphore(dst.sem)
 +                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
 +                match ext_sem.get_semaphore_fd(&get_info) {
-+                    Ok(fd) if fd >= 0 => return Some(fd),
-+                    Ok(_) => {}
++                    Ok(fd) if fd >= 0 => return Some((Some(fd), out_bounds)),
++                    Ok(_) => return Some((None, out_bounds)),
 +                    Err(e) => warn!("vkGetSemaphoreFdKHR failed: {e:?}"),
 +                }
 +            }
++            return Some((None, out_bounds));
 +        }
-+
-+        None
 +    }
 +}
 diff --git a/src/pico_ipc/mod.rs b/src/pico_ipc/mod.rs
@@ -5498,7 +5927,7 @@ index 0000000..ec614eb
 @@ -0,0 +1,15 @@
 +//! Stage S5 cross-process OpenXR IPC backend (`#[cfg(feature = "pico_s4_ipc")]`).
 +//!
-+//! Connects glibc `vrclient.so` to the Bionic OpenXR host (`org.plyx.runtime`)
++//! Connects glibc `vrclient.so` to the Bionic OpenXR host (`org.picoalyx.host`)
 +//! over `$PICO_XR_SOCK` (`AF_UNIX` + `SCM_RIGHTS`) and `pico_xr_shm_t` futex rings.
 +
 +pub mod dmabuf_vk;
@@ -5513,15 +5942,15 @@ index 0000000..ec614eb
 +pub use xr_driver::{PicoXrRuntime, get_instance_proc_addr, runtime_for_instance};
 diff --git a/src/pico_ipc/protocol.rs b/src/pico_ipc/protocol.rs
 new file mode 100644
-index 0000000..4121350
+index 0000000..c295da1
 --- /dev/null
 +++ b/src/pico_ipc/protocol.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,458 @@
 +#![allow(dead_code)]
 +//! Rust `#[repr(C)]` mirror of `s4_xr_host/ipc/pico_xr_protocol.h`.
 +//!
 +//! Compile-time size and offset assertions guarantee byte-for-byte ABI parity
-+//! with the Bionic C++ host (`org.plyx.runtime`).
++//! with the Bionic C++ host (`org.picoalyx.host`).
 +
 +use std::mem::{offset_of, size_of};
 +use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -5751,7 +6180,7 @@ index 0000000..4121350
 +    pub eye_width: u32,
 +    pub eye_height: u32,
 +    pub refresh_rate_hz_x100: u32,
-+    pub _pad0: u32,
++    pub last_gpu_us: u32,
 +    pub hmd_pose: PicoPose,
 +    pub views: [PicoView; PICO_EYE_COUNT],
 +    pub gaze: PicoEyeGaze,
@@ -5813,7 +6242,7 @@ index 0000000..4121350
 +            eye_width: 1296,
 +            eye_height: 1200,
 +            refresh_rate_hz_x100: 7200,
-+            _pad0: 0,
++            last_gpu_us: 0,
 +            hmd_pose,
 +            views: [left_view, right_view],
 +            gaze: PicoEyeGaze::default(),
@@ -5944,6 +6373,7 @@ index 0000000..4121350
 +    assert!(size_of::<PicoHandState>() == 1192);
 +    assert!(size_of::<PicoDmabufDesc>() == 40);
 +    assert!(size_of::<PicoFrameState>() == 2768);
++    assert!(offset_of!(PicoFrameState, last_gpu_us) == offset_of!(PicoFrameState, refresh_rate_hz_x100) + 4);
 +    assert!(size_of::<PicoSubmitState>() == 232);
 +    assert!(size_of::<PicoHapticReq>() == 24);
 +    assert!(size_of::<PicoAudioRing>() == 32800);
@@ -8865,7 +9295,7 @@ index 0000000..8675a83
 +    use super::*;
 +    use std::path::PathBuf;
 +
-+    /// In-process simulator of `org.plyx.runtime` speaking the exact S4 wire protocol
++    /// In-process simulator of `org.picoalyx.host` speaking the exact S4 wire protocol
 +    /// (`AF_UNIX` + `SCM_RIGHTS` + `pico_xr_shm_t` + futex).
 +    pub struct PicoHostSim {
 +        pub sock_path: PathBuf,
@@ -9132,10 +9562,10 @@ index 0000000..8675a83
 +}
 diff --git a/src/pico_ipc/xr_driver.rs b/src/pico_ipc/xr_driver.rs
 new file mode 100644
-index 0000000..2c81350
+index 0000000..15e4aec
 --- /dev/null
 +++ b/src/pico_ipc/xr_driver.rs
-@@ -0,0 +1,2582 @@
+@@ -0,0 +1,2593 @@
 +//! Remote OpenXR 1.0 C-ABI entry driver backed by `PicoIpcClient`.
 +//!
 +//! Eliminates `libopenxr_loader.so` completely on the glibc guest and routes
@@ -9386,6 +9816,17 @@ index 0000000..2c81350
 +                && old >= 0
 +            {
 +                unsafe { libc::close(old) };
++            }
++        }
++    }
++
++    pub fn record_eye_bounds(&self, eye: usize, bounds: [f32; 4]) {
++        if eye < PICO_EYE_COUNT {
++            let mut ps = self.pending_submit.lock().unwrap();
++            if eye == 0 {
++                ps.bounds_left = bounds;
++            } else {
++                ps.bounds_right = bounds;
 +            }
 +        }
 +    }
@@ -11775,7 +12216,7 @@ index a100b6e..032e753 100644
          &self,
          _: vr::TextureID_t,
 diff --git a/src/system.rs b/src/system.rs
-index 56c4886..7e0ed47 100644
+index 56c4886..c984c4f 100644
 --- a/src/system.rs
 +++ b/src/system.rs
 @@ -259,24 +259,37 @@ impl vr::IVRSystem026_Interface for System {
@@ -12058,14 +12499,28 @@ index 56c4886..7e0ed47 100644
  }
  
  impl vr::IVRSystem009On011 for System {
-@@ -1049,6 +1132,36 @@ impl vr::IVRSystem009On011 for System {
+@@ -1049,6 +1132,77 @@ impl vr::IVRSystem009On011 for System {
      }
  }
  
 +#[cfg(feature = "pico_s4_ipc")]
-+pub(crate) fn project_gaze_for_projection(
++fn configured_gaze_vergence_diopters() -> f32 {
++    static VERGENCE_D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++    *VERGENCE_D.get_or_init(|| {
++        std::env::var("PICO_GAZE_VERGENCE_D")
++            .ok()
++            .and_then(|s| s.trim().parse::<f32>().ok())
++            .filter(|v| v.is_finite())
++            .map(|v| v.clamp(0.0, 3.33))
++            .unwrap_or(0.0)
++    })
++}
++
++#[cfg(feature = "pico_s4_ipc")]
++pub(crate) fn project_gaze_for_projection_with_vergence(
 +    gaze: &crate::pico_ipc::PicoEyeGaze,
 +    proj: &vr::HmdMatrix44_t,
++    vergence_diopters: f32,
 +) -> Option<[f32; 2]> {
 +    if gaze.valid == 0 {
 +        return None;
@@ -12084,18 +12539,45 @@ index 56c4886..7e0ed47 100644
 +        return None;
 +    }
 +    let m = proj.m;
-+    let ndc_x = (m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z) / neg_dz;
-+    let ndc_y = (m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z) / neg_dz;
++    let d_clamp = if vergence_diopters.is_finite() {
++        vergence_diopters.clamp(0.0, 3.33)
++    } else {
++        0.0
++    };
++    // XR-3: For asymmetric stereo frusta (+vr_symmetric_fov 0), m[0][2] < 0 identifies Left eye
++    // (-32 mm from cyclopean VIEW origin) and m[0][2] > 0 identifies Right eye (+32 mm).
++    let eye_x = if d_clamp > 0.0 {
++        if m[0][2] < -1e-4 {
++            -0.032_f32
++        } else if m[0][2] > 1e-4 {
++            0.032_f32
++        } else {
++            0.0_f32
++        }
++    } else {
++        0.0_f32
++    };
++    let dx = d.x - eye_x * d_clamp;
++    let ndc_x = (m[0][0] * dx + m[0][1] * d.y + m[0][2] * d.z) / neg_dz;
++    let ndc_y = (m[1][0] * dx + m[1][1] * d.y + m[1][2] * d.z) / neg_dz;
 +    if !ndc_x.is_finite() || !ndc_y.is_finite() {
 +        return None;
 +    }
 +    Some([ndc_x, ndc_y])
 +}
 +
++#[cfg(feature = "pico_s4_ipc")]
++pub(crate) fn project_gaze_for_projection(
++    gaze: &crate::pico_ipc::PicoEyeGaze,
++    proj: &vr::HmdMatrix44_t,
++) -> Option<[f32; 2]> {
++    project_gaze_for_projection_with_vergence(gaze, proj, configured_gaze_vergence_diopters())
++}
++
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1056,6 +1169,91 @@ mod tests {
+@@ -1056,6 +1210,91 @@ mod tests {
      use std::ffi::CStr;
      use vr::IVRSystem022_Interface;
  
