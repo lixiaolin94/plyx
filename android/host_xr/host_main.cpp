@@ -141,6 +141,25 @@ bool file_exists(const std::string &p) {
     return !p.empty() && access(p.c_str(), R_OK) == 0;
 }
 
+void write_file_atomic(const std::string &path, const std::string &content) {
+    std::string tmp = path + ".host." + std::to_string((long)getpid()) + ".tmp";
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f) {
+        f = std::fopen(path.c_str(), "wb");
+        if (!f) return;
+        std::fwrite(content.data(), 1, content.size(), f);
+        std::fclose(f);
+        return;
+    }
+    std::fwrite(content.data(), 1, content.size(), f);
+    std::fflush(f);
+    fsync(fileno(f));
+    std::fclose(f);
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+    }
+}
+
 std::string resolve_launch_mode(const AppPaths &paths) {
     std::string explicit_mode = read_trimmed_file(paths.files_dir + "/launch_mode", "");
     if (!explicit_mode.empty()) return explicit_mode;
@@ -153,7 +172,8 @@ std::string resolve_launch_mode(const AppPaths &paths) {
 
 pid_t spawn_hlvr_guest(const AppPaths &paths, const std::string &sock_path,
                        const std::string &audio_sock_path,
-                       uint32_t eye_w, uint32_t eye_h) {
+                       uint32_t eye_w, uint32_t eye_h,
+                       uint32_t refresh_hz) {
     std::string script_path = paths.files_dir + "/guest_runtime/run_plyx.sh";
     std::string log_path = paths.files_dir + "/hlvr.log";
 
@@ -180,6 +200,7 @@ pid_t spawn_hlvr_guest(const AppPaths &paths, const std::string &sock_path,
         setenv("PICO_AUDIO_SOCK", audio_sock_path.c_str(), 1);
         setenv("PICO_EYE_WIDTH", std::to_string(eye_w).c_str(), 1);
         setenv("PICO_EYE_HEIGHT", std::to_string(eye_h).c_str(), 1);
+        setenv("PICO_REFRESH_HZ", std::to_string(refresh_hz).c_str(), 1);
 
         char *argv[] = {
             const_cast<char *>("/system/bin/sh"),
@@ -380,15 +401,28 @@ void android_main(struct android_app *app) {
     /* 2. Initialize OpenXR Host & Vulkan AHardwareBuffer surfaces */
     uint32_t eye_w_override = read_u32_file(paths.files_dir + "/s4_eye_width", 0);
     uint32_t eye_h_override = read_u32_file(paths.files_dir + "/s4_eye_height", 0);
-    uint32_t render_percent = read_u32_file(paths.files_dir + "/render_percent", 64);
+    uint32_t refresh_hz_cfg = file_exists(paths.files_dir + "/refresh_hz")
+                                  ? read_u32_file(paths.files_dir + "/refresh_hz", 72)
+                                  : read_u32_file("/sdcard/PLyx/refresh_hz", 72);
+    uint32_t target_refresh_hz = (refresh_hz_cfg >= 85) ? 90u : 72u;
+
+    uint32_t render_percent = read_u32_file(paths.files_dir + "/render_percent", 84);
+    if (!file_exists(paths.files_dir + "/render_percent")) {
+        if (file_exists("/sdcard/PLyx/render_percent")) {
+            render_percent = read_u32_file("/sdcard/PLyx/render_percent", render_percent);
+        } else if (target_refresh_hz == 90u) {
+            render_percent = 58u;
+        }
+    }
     if (render_percent < 40) render_percent = 40;
     if (render_percent > 100) render_percent = 100;
-    std::string sharpen_mode = read_trimmed_file(paths.files_dir + "/sharpen_mode", "normal");
+    std::string sharpen_mode = read_trimmed_file(paths.files_dir + "/sharpen_mode", "off");
     bool allow_eye_gaze = paths.eye_tracking_granted ||
                           (read_u32_file(paths.files_dir + "/s4_enable_eye_gaze", 0) != 0);
     std::string metrics_path = paths.files_dir + "/s4_host_metrics.json";
 
     pico_host::XrSessionHost xr_host;
+    xr_host.set_target_refresh_hz(static_cast<float>(target_refresh_hz));
     if (!xr_host.init(vm, activity, paths.activity_cls,
                       eye_w_override, eye_h_override,
                       render_percent, sharpen_mode,
@@ -401,10 +435,15 @@ void android_main(struct android_app *app) {
         return;
     }
 
-    uint32_t timeout_ms_cfg = read_u32_file(paths.files_dir + "/s4_guest_timeout_ms", 13);
-    if (timeout_ms_cfg < 5) timeout_ms_cfg = 5;
-    if (timeout_ms_cfg > 50) timeout_ms_cfg = 50;
-    xr_host.set_guest_wait_timeout_ns(static_cast<int64_t>(timeout_ms_cfg) * 1000000LL);
+    int64_t default_timeout_ns = (target_refresh_hz >= 85u) ? 9600000LL : 13000000LL;
+    if (file_exists(paths.files_dir + "/s4_guest_timeout_ms")) {
+        uint32_t timeout_ms_cfg = read_u32_file(paths.files_dir + "/s4_guest_timeout_ms", 13);
+        if (timeout_ms_cfg < 5) timeout_ms_cfg = 5;
+        if (timeout_ms_cfg > 50) timeout_ms_cfg = 50;
+        xr_host.set_guest_wait_timeout_ns(static_cast<int64_t>(timeout_ms_cfg) * 1000000LL);
+    } else {
+        xr_host.set_guest_wait_timeout_ns(default_timeout_ns);
+    }
 
     /* 3. Open AAudio low-latency consumer (armed; starts cleanly after 2-3 periods pre-buffered!) */
     pico_host::AudioConsumer audio;
@@ -439,18 +478,41 @@ void android_main(struct android_app *app) {
     int listen_fd = pico_ipc_listen(sock_path.c_str());
     int conn_fd = -1;
     bool guest_ready = false;
+    bool in_fatal_boot_error = false;
+    bool finishing_activity = false;
     pid_t guest_pid = -1;
 
     if (listen_fd >= 0) {
         HLOGI("IPC server listening on %s (audio=%s)", sock_path.c_str(), audio_sock_path.c_str());
+        std::string pre_stage = read_trimmed_file(paths.files_dir + "/boot_stage.txt", "");
         if (launch_mode == "hlvr") {
-            guest_pid = spawn_hlvr_guest(paths, sock_path, audio_sock_path,
-                                         xr_host.eye_width(), xr_host.eye_height());
+            if (pre_stage.rfind("ERR:RUNTIME_CORRUPT", 0) == 0) {
+                HLOGE("Runtime extraction failed prior to spawn (%s); displaying error HUD",
+                      pre_stage.c_str());
+                in_fatal_boot_error = true;
+                xr_host.notify_boot_error();
+            } else {
+                guest_pid = spawn_hlvr_guest(paths, sock_path, audio_sock_path,
+                                             xr_host.eye_width(), xr_host.eye_height(),
+                                             static_cast<uint32_t>(xr_host.refresh_rate_hz() + 0.5f));
+                if (guest_pid < 0) {
+                    if (pre_stage.rfind("ERR:", 0) != 0) {
+                        write_file_atomic(paths.files_dir + "/boot_stage.txt",
+                                          "ERR:RUNTIME_CORRUPT|spawn_failed\n");
+                    }
+                    in_fatal_boot_error = true;
+                    xr_host.notify_boot_error();
+                }
+            }
         } else {
             guest_pid = spawn_hello_guest(paths, sock_path, audio_sock_path, launch_mode);
         }
     } else {
         HLOGE("pico_ipc_listen(%s) failed: %d", sock_path.c_str(), listen_fd);
+        write_file_atomic(paths.files_dir + "/boot_stage.txt",
+                          "ERR:RUNTIME_CORRUPT|ipc_listen_failed\n");
+        in_fatal_boot_error = true;
+        xr_host.notify_boot_error();
     }
 
     /* 6. Main Android + OpenXR 72 Hz loop */
@@ -533,15 +595,55 @@ void android_main(struct android_app *app) {
             int st = 0;
             pid_t wp = waitpid(guest_pid, &st, WNOHANG);
             if (wp == guest_pid) {
+                std::string exit_detail;
+                bool clean_exit = false;
                 if (WIFEXITED(st)) {
-                    HLOGE("Guest pid=%d exited with status=%d", (int)guest_pid, WEXITSTATUS(st));
+                    int code = WEXITSTATUS(st);
+                    clean_exit = (code == 0);
+                    exit_detail = "code=" + std::to_string(code);
+                    HLOGE("Guest pid=%d exited with status=%d", (int)guest_pid, code);
                 } else if (WIFSIGNALED(st)) {
-                    HLOGE("Guest pid=%d killed by signal=%d", (int)guest_pid, WTERMSIG(st));
+                    int sig = WTERMSIG(st);
+                    exit_detail = "signal=" + std::to_string(sig);
+                    HLOGE("Guest pid=%d killed by signal=%d", (int)guest_pid, sig);
+                } else {
+                    exit_detail = "unknown";
+                    HLOGE("Guest pid=%d exited (raw status=%d)", (int)guest_pid, st);
                 }
                 guest_pid = -1;
                 if (conn_fd >= 0) { close(conn_fd); conn_fd = -1; }
                 guest_ready = false;
+
+                if (xr_host.ever_had_submit() && clean_exit) {
+                    HLOGI("Guest exited cleanly after gameplay; requesting activity finish");
+                    if (!finishing_activity) {
+                        ANativeActivity_finish(app->activity);
+                        finishing_activity = true;
+                    }
+                } else if (launch_mode == "hlvr") {
+                    std::string cur_stage = read_trimmed_file(paths.files_dir + "/boot_stage.txt", "");
+                    if (cur_stage.rfind("ERR:", 0) != 0) {
+                        std::string err_prefix = xr_host.ever_had_submit()
+                                                     ? "ERR:GUEST_CRASHED|"
+                                                     : "ERR:GUEST_EXITED|";
+                        write_file_atomic(paths.files_dir + "/boot_stage.txt",
+                                          err_prefix + exit_detail + "\n");
+                        HLOGE("Watchdog promoted silent guest exit to %s%s",
+                              err_prefix.c_str(), exit_detail.c_str());
+                    }
+                    in_fatal_boot_error = true;
+                    xr_host.notify_boot_error();
+                }
             }
+        }
+
+        /* When sitting on a fatal preflight/error card and user presses Home (APP_CMD_PAUSE),
+         * finish this activity cleanly so relaunching PLyx after fixing permissions/assets runs
+         * a fresh onCreate() + preflight check instead of resuming the stale error card. */
+        if (in_fatal_boot_error && !finishing_activity && !app_state.resumed) {
+            HLOGI("Activity paused while in fatal error state; finishing for clean relaunch");
+            ANativeActivity_finish(app->activity);
+            finishing_activity = true;
         }
 
         xr_host.poll_events(&xr_exit);

@@ -12,9 +12,34 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
+#if __has_include(<linux/sync_file.h>)
+#include <linux/sync_file.h>
+#else
+struct sync_fence_info {
+    char     obj_name[32];
+    char     driver_name[32];
+    int32_t  status;
+    uint32_t flags;
+    uint64_t timestamp_ns;
+};
+struct sync_file_info {
+    char     name[32];
+    int32_t  status;
+    uint32_t flags;
+    uint32_t num_fences;
+    uint32_t pad;
+    uint64_t sync_fence_info;
+};
+#define SYNC_IOC_MAGIC '>'
+#define SYNC_IOC_FILE_INFO _IOWR(SYNC_IOC_MAGIC, 4, struct sync_file_info)
+#endif
 
 #define XLOGI(...) __android_log_print(ANDROID_LOG_INFO, "PicoXRHost", __VA_ARGS__)
 #define XLOGW(...) __android_log_print(ANDROID_LOG_WARN, "PicoXRHost", __VA_ARGS__)
@@ -101,6 +126,11 @@ XrCompositionLayerSettingsFlagsFB parse_sharpen_flags(const std::string &mode,
     }
     if (mode == "off") {
         if (canonical_out) *canonical_out = "off";
+        /* Always keep hardware polyphase lens supersampling enabled to avoid raw bilinear warp */
+        return XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
+    }
+    if (mode == "raw_off") {
+        if (canonical_out) *canonical_out = "raw_off";
         return 0;
     }
     if (canonical_out) *canonical_out = "normal";
@@ -187,8 +217,10 @@ bool XrSessionHost::init(JavaVM *vm, jobject activity, jclass activity_cls,
     last_hud_refresh_ns_ = 0;
     last_boot_stage_read_ns_ = 0;
     cached_boot_stage_line_.clear();
+    last_logged_boot_stage_.clear();
     hud_uploaded_once_ = false;
     hud_disabled_logged_ = false;
+    guest_fatal_error_ = false;
     ever_had_submit_ = false;
     last_fresh_submit_ns_ = 0;
     loading_transition_active_ = false;
@@ -221,10 +253,130 @@ bool XrSessionHost::init(JavaVM *vm, jobject activity, jclass activity_cls,
         last_inject_idx_[h] = -1;
     }
     load_test_input_script();
-    XLOGI("Frame pacing: mode=%s wait_timeout=%.2fms wake_lead_ms=%u pipelined=%s running_start=%.2fms render_percent=%u sharpen_mode=%s",
-          launch_mode_.c_str(), guest_wait_timeout_ns_ / 1e6, wake_lead_ms_,
-          (launch_mode_ == "hlvr") ? ((wake_lead_ms_ >= 14u) ? "full_period" : "wake_lead") : "lead",
-          running_start_ns_ / 1e6, render_percent_, sharpen_mode_.c_str());
+    load_qa_visual_harness();
+    gaze_vergence_diopters_ = 0.85f;
+    foveal_radius_ = 0.22f;
+    gaze_deadband_deg_ = 0.8f;
+    gaze_filter_has_state_ = false;
+    gaze_last_sample_ns_ = 0;
+    sess_gaze_age_ms_.clear();
+    close_pending_gpu_fences();
+    pending_gpu_fence_head_ = 0;
+    last_gpu_done_ns_ = 0;
+    ema_gpu_ms_ = 0.0;
+    last_measured_gpu_us_ = 0;
+    last_active_eye_w_ = 0;
+    last_active_eye_h_ = 0;
+    gpu_fence_ioctl_warned_ = false;
+    win_gpu_ms_.clear();
+    sess_gpu_ms_.clear();
+    soft_aa_mode_ = 1;
+    soft_aa_mode_str_ = "soft";
+    host_upscale_percent_ = 0u;
+    taa_alpha_ = 0.32f;
+    cas_strength_ = 0.25f;
+    for (int e = 0; e < PICO_EYE_COUNT; ++e) {
+        prev_taa_view_[e] = pico_view_t{};
+        prev_taa_seq_[e] = 0;
+        prev_taa_recenter_seq_[e] = 0;
+        prev_taa_w_[e] = 0;
+        prev_taa_h_[e] = 0;
+        taa_hist_valid_[e] = false;
+        taa_ping_[e] = 0;
+    }
+    last_valid_sub_recenter_seq_ = 0;
+    last_gaze_ndc_x_[0] = last_gaze_ndc_x_[1] = 0.0f;
+    last_gaze_ndc_y_[0] = last_gaze_ndc_y_[1] = 0.0f;
+    if (!files_dir_.empty()) {
+        std::string sa = read_first_line_trimmed(files_dir_ + "/soft_aa_mode", "");
+        if (sa == "off" || sa == "0") {
+            soft_aa_mode_ = 0;
+            soft_aa_mode_str_ = "off";
+        } else if (sa == "ultra_soft" || sa == "2") {
+            soft_aa_mode_ = 2;
+            soft_aa_mode_str_ = "ultra_soft";
+        } else if (sa == "soft" || sa == "1") {
+            soft_aa_mode_ = 1;
+            soft_aa_mode_str_ = "soft";
+        }
+        std::string hu = read_first_line_trimmed(files_dir_ + "/host_upscale_percent", "");
+        if (!hu.empty()) {
+            char *ep = nullptr;
+            long v = std::strtol(hu.c_str(), &ep, 10);
+            if (ep != hu.c_str()) {
+                if (v <= 0) host_upscale_percent_ = 0u;
+                else if (v > 100) host_upscale_percent_ = 100u;
+                else host_upscale_percent_ = static_cast<uint32_t>(v);
+            }
+        } else if (soft_aa_mode_ == 0) {
+            host_upscale_percent_ = 0u;
+        }
+        std::string ta = read_first_line_trimmed(files_dir_ + "/taa_alpha", "");
+        if (!ta.empty()) {
+            char *ep = nullptr;
+            float v = std::strtof(ta.c_str(), &ep);
+            if (ep != ta.c_str() && std::isfinite(v)) {
+                taa_alpha_ = std::max(0.0f, std::min(0.75f, v));
+            }
+        }
+        std::string cs = read_first_line_trimmed(files_dir_ + "/cas_strength", "");
+        if (!cs.empty()) {
+            char *ep = nullptr;
+            float v = std::strtof(cs.c_str(), &ep);
+            if (ep != cs.c_str() && std::isfinite(v)) {
+                cas_strength_ = std::max(0.0f, std::min(1.0f, v));
+            }
+        }
+        std::string vd = read_first_line_trimmed(files_dir_ + "/gaze_vergence_diopters", "");
+        if (!vd.empty()) {
+            char *ep = nullptr;
+            float v = std::strtof(vd.c_str(), &ep);
+            if (ep != vd.c_str() && std::isfinite(v)) {
+                gaze_vergence_diopters_ = std::max(0.0f, std::min(3.33f, v));
+            }
+        }
+        std::string gd = read_first_line_trimmed(files_dir_ + "/gaze_deadband_deg", "");
+        if (!gd.empty()) {
+            char *ep = nullptr;
+            float v = std::strtof(gd.c_str(), &ep);
+            if (ep != gd.c_str() && std::isfinite(v)) {
+                gaze_deadband_deg_ = std::max(0.0f, std::min(5.0f, v));
+            }
+        }
+        std::string fdm_opt = read_first_line_trimmed(files_dir_ + "/s5_fdm", "1");
+        std::string fi_str = read_first_line_trimmed(files_dir_ + "/s5_fove_inner", "");
+        std::string fo_str = read_first_line_trimmed(files_dir_ + "/s5_fove_outer", "");
+        if (fdm_opt == "0" || fi_str == "def") {
+            foveal_radius_ = 0.22f;
+        } else if (!fi_str.empty() || !fo_str.empty()) {
+            float fi_val = -1.0f, fo_val = -1.0f;
+            if (!fi_str.empty() && fi_str != "def") {
+                char *ep = nullptr;
+                float v = std::strtof(fi_str.c_str(), &ep);
+                if (ep != fi_str.c_str() && std::isfinite(v)) fi_val = v;
+            }
+            if (!fo_str.empty() && fo_str != "def") {
+                char *ep = nullptr;
+                float v = std::strtof(fo_str.c_str(), &ep);
+                if (ep != fo_str.c_str() && std::isfinite(v)) fo_val = v;
+            }
+            if (fi_val > 0.0f && fo_val > 0.0f) {
+                foveal_radius_ = std::max(0.20f, std::min(0.38f, 0.5f * (fi_val + fo_val)));
+            } else if (fi_val > 0.0f) {
+                foveal_radius_ = std::max(0.20f, std::min(0.38f, fi_val));
+            } else if (fo_val > 0.0f) {
+                foveal_radius_ = std::max(0.20f, std::min(0.38f, fo_val));
+            }
+        }
+    }
+    compositor_.set_soft_aa_mode(soft_aa_mode_);
+    compositor_.set_cas_strength(cas_strength_);
+    compositor_.set_foveal_radius(foveal_radius_);
+    XLOGI("Frame pacing: mode=%s target_hz=%.1f wait_timeout=%.2fms wake_lead_ms=%u render_percent=%u sharpen_mode=%s soft_aa=%s host_up=%u%% taa=%.2f cas=%.2f gaze_D=%.2f fove_r=%.2f deadband=%.2fdeg qa=%d",
+          launch_mode_.c_str(), target_refresh_hz_, guest_wait_timeout_ns_ / 1e6, wake_lead_ms_,
+          render_percent_, sharpen_mode_.c_str(), soft_aa_mode_str_.c_str(), host_upscale_percent_,
+          taa_alpha_, cas_strength_,
+          gaze_vergence_diopters_, foveal_radius_, gaze_deadband_deg_, (int)qa_harness_enabled_);
     sess_pose_to_submit_.reserve(25000);
     sess_host_added_.reserve(25000);
     sess_host_wake_to_end_.reserve(25000);
@@ -385,25 +537,36 @@ bool XrSessionHost::init(JavaVM *vm, jobject activity, jclass activity_cls,
                               reinterpret_cast<PFN_xrVoidFunction *>(&pfn_req_rr));
         xrGetInstanceProcAddr(instance_, "xrGetDisplayRefreshRateFB",
                               reinterpret_cast<PFN_xrVoidFunction *>(&pfn_get_rr));
+        bool target_supported = false;
         if (pfn_enum_rr) {
             uint32_t rr_count = 0;
             pfn_enum_rr(session_, 0, &rr_count, nullptr);
             std::vector<float> rates(rr_count);
             if (rr_count > 0 && XR_SUCCEEDED(pfn_enum_rr(session_, rr_count, &rr_count, rates.data()))) {
-                for (float r : rates) XLOGI("Supported display refresh rate: %.1f Hz", r);
+                for (float r : rates) {
+                    XLOGI("Supported display refresh rate: %.1f Hz", r);
+                    if (std::fabs(r - target_refresh_hz_) < 1.5f) target_supported = true;
+                }
             }
         }
+        float req_hz = target_supported ? target_refresh_hz_ : 72.0f;
+        XrResult rr_res = XR_ERROR_FUNCTION_UNSUPPORTED;
         if (pfn_req_rr) {
-            XrResult rr_res = pfn_req_rr(session_, 72.0f);
-            XLOGI("xrRequestDisplayRefreshRateFB(72.0) -> %d", rr_res);
+            rr_res = pfn_req_rr(session_, req_hz);
+            XLOGI("xrRequestDisplayRefreshRateFB(%.1f) -> %d", req_hz, rr_res);
         }
+        float hw_cur = req_hz;
         if (pfn_get_rr) {
-            float cur = 72.0f;
-            if (XR_SUCCEEDED(pfn_get_rr(session_, &cur)) && cur > 1.0f) {
-                active_refresh_rate_ = cur;
+            float q = req_hz;
+            if (XR_SUCCEEDED(pfn_get_rr(session_, &q)) && q > 1.0f) {
+                hw_cur = q;
             }
         }
-        XLOGI("Active display refresh rate: %.2f Hz", active_refresh_rate_);
+        /* Keep active_refresh_rate_ locked to req_hz when request succeeded so asynchronous
+         * Launcher 90->72Hz MCU ramp never leaks 90Hz into Source 2 TickRateLockedToDisplayRate. */
+        active_refresh_rate_ = XR_SUCCEEDED(rr_res) ? req_hz : hw_cur;
+        XLOGI("Active display refresh rate (effective): %.2f Hz (hw_current=%.2f Hz, requested=%.1f Hz)",
+              active_refresh_rate_, hw_cur, req_hz);
     }
 
     /* 8. Thread & sustained performance hints */
@@ -420,10 +583,23 @@ bool XrSessionHost::init(JavaVM *vm, jobject activity, jclass activity_cls,
         xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT",
                               reinterpret_cast<PFN_xrVoidFunction *>(&pfn_perf));
         if (pfn_perf) {
-            pfn_perf(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
-                     XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
-            pfn_perf(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
-                     XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            XrResult cpu_r = pfn_perf(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
+                                      XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            std::string gpu_lvl = files_dir_.empty()
+                                      ? "sustained"
+                                      : read_first_line_trimmed(files_dir_ + "/gpu_perf_level", "sustained");
+            XrPerfSettingsLevelEXT req_gpu = (gpu_lvl == "boost")
+                                                 ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT
+                                                 : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+            XrResult gpu_r = pfn_perf(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, req_gpu);
+            const char *gpu_tag = (req_gpu == XR_PERF_SETTINGS_LEVEL_BOOST_EXT) ? "BOOST" : "SUSTAINED_HIGH";
+            if (XR_FAILED(gpu_r) && req_gpu == XR_PERF_SETTINGS_LEVEL_BOOST_EXT) {
+                gpu_r = pfn_perf(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
+                                 XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+                gpu_tag = "SUSTAINED_HIGH_FALLBACK";
+            }
+            XLOGI("XR_EXT_performance_settings: CPU=SUSTAINED_HIGH(%d) GPU=%s(%d)",
+                  (int)cpu_r, gpu_tag, (int)gpu_r);
         }
     }
 
@@ -475,12 +651,16 @@ bool XrSessionHost::init(JavaVM *vm, jobject activity, jclass activity_cls,
         shm->eye_width = eye_width_;
         shm->eye_height = eye_height_;
         shm->swapchain_slots = PICO_SWAPCHAIN_SLOTS;
+        shm->frame_ring[0].refresh_rate_hz_x100 =
+            static_cast<uint32_t>(std::lround(active_refresh_rate_ * 100.0f));
     }
 
     window_start_ns_ = pico_now_ns();
-    XLOGI("XrSessionHost initialized cleanly: %ux%u (render_percent=%u%%) @ %.1f Hz "
+    XLOGI("XrSessionHost initialized cleanly: %ux%u (render_percent=%u%%, swapchain=%ux%u, soft_aa=%s) @ %.1f Hz "
           "(eye_gaze=%d, layer_settings=%d, sharpen=%s, hud_jni=%d)",
-          eye_width_, eye_height_, render_percent_, active_refresh_rate_,
+          eye_width_, eye_height_, render_percent_,
+          swapchains_[0].width, swapchains_[0].height, soft_aa_mode_str_.c_str(),
+          active_refresh_rate_,
           (int)eye_gaze_supported_, (int)layer_settings_enabled_,
           sharpen_mode_.c_str(), (int)(m_render_hud_ != nullptr));
     return true;
@@ -647,12 +827,16 @@ bool XrSessionHost::create_swapchains(uint32_t override_w, uint32_t override_h) 
 
     const uint32_t rec_w = vc_views[0].recommendedImageRectWidth;
     const uint32_t rec_h = vc_views[0].recommendedImageRectHeight;
+    rec_eye_w_ = rec_w;
+    rec_eye_h_ = rec_h;
     if (override_w > 0 && override_h > 0) {
         eye_width_ = override_w;
         eye_height_ = override_h;
     } else {
-        eye_width_ = ((rec_w * render_percent_ + 50u) / 100u) & ~3u;
-        eye_height_ = ((rec_h * render_percent_ + 50u) / 100u) & ~3u;
+        /* XR-2a: Align to 32-pixel FDM texel grid so Source 2's scene RT matches swapchain 1:1
+         * without non-integer horizontal stretch beat-frequency shimmer (e.g. 64% -> 1664x1536). */
+        eye_width_ = (((rec_w * render_percent_ + 50u) / 100u) + 16u) & ~31u;
+        eye_height_ = (((rec_h * render_percent_ + 50u) / 100u) + 16u) & ~31u;
         if (eye_width_ < 64u) eye_width_ = 64u;
         if (eye_height_ < 64u) eye_height_ = 64u;
     }
@@ -679,14 +863,23 @@ bool XrSessionHost::create_swapchains(uint32_t override_w, uint32_t override_h) 
     compositor_.set_swapchain_format(static_cast<VkFormat>(chosen_fmt));
     XLOGI("Selected OpenXR Vulkan swapchain format: %lld", (long long)chosen_fmt);
 
+    uint32_t sc_w = eye_width_;
+    uint32_t sc_h = eye_height_;
+    if (soft_aa_mode_ > 0 && host_upscale_percent_ > render_percent_ && override_w == 0 && override_h == 0) {
+        sc_w = (((rec_w * host_upscale_percent_ + 50u) / 100u) + 16u) & ~31u;
+        sc_h = (((rec_h * host_upscale_percent_ + 50u) / 100u) + 16u) & ~31u;
+        if (sc_w < eye_width_) sc_w = eye_width_;
+        if (sc_h < eye_height_) sc_h = eye_height_;
+    }
+
     for (int e = 0; e < PICO_EYE_COUNT; ++e) {
         XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
                          XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
         sci.format = chosen_fmt;
         sci.sampleCount = 1;
-        sci.width = eye_width_;
-        sci.height = eye_height_;
+        sci.width = sc_w;
+        sci.height = sc_h;
         sci.faceCount = 1;
         sci.arraySize = 1;
         sci.mipCount = 1;
@@ -696,8 +889,8 @@ bool XrSessionHost::create_swapchains(uint32_t override_w, uint32_t override_h) 
             XLOGE("xrCreateSwapchain(eye=%d) failed: %d", e, xr);
             return false;
         }
-        swapchains_[e].width = eye_width_;
-        swapchains_[e].height = eye_height_;
+        swapchains_[e].width = sc_w;
+        swapchains_[e].height = sc_h;
 
         uint32_t img_count = 0;
         xrEnumerateSwapchainImages(swapchains_[e].handle, 0, &img_count, nullptr);
@@ -705,7 +898,8 @@ bool XrSessionHost::create_swapchains(uint32_t override_w, uint32_t override_h) 
         xrEnumerateSwapchainImages(
             swapchains_[e].handle, img_count, &img_count,
             reinterpret_cast<XrSwapchainImageBaseHeader *>(swapchains_[e].images.data()));
-        XLOGI("Eye %d swapchain created: %u images (%ux%u)", e, img_count, eye_width_, eye_height_);
+        XLOGI("Eye %d swapchain created: %u images (%ux%u, guest_eye=%ux%u, soft_aa=%s)",
+              e, img_count, sc_w, sc_h, eye_width_, eye_height_, soft_aa_mode_str_.c_str());
     }
 
     /* Create 1024x512 in-VR Chinese loading HUD quad swapchain */
@@ -847,6 +1041,18 @@ void XrSessionHost::render_boot_hud_fallback(int progress_pct, std::vector<uint8
     }
 }
 
+void XrSessionHost::notify_boot_error() {
+    guest_fatal_error_ = true;
+    last_boot_stage_read_ns_ = 0;
+    last_hud_refresh_ns_ = 0;
+    cached_boot_stage_line_.clear();
+    if (ever_had_submit_) {
+        boot_quad_needs_anchor_ = true;
+        loading_transition_active_ = false;
+        loading_hud_uploaded_ = false;
+    }
+}
+
 bool XrSessionHost::refresh_boot_hud(int64_t now_ns) {
     if (hud_swapchain_.handle == XR_NULL_HANDLE || hud_swapchain_.images.empty()) return false;
     if (hud_uploaded_once_ && (now_ns - last_hud_refresh_ns_) < kHudRefreshIntervalNs) {
@@ -903,10 +1109,17 @@ bool XrSessionHost::refresh_boot_hud(int64_t now_ns) {
     }
 
     if (up_ok) {
-        if (!hud_uploaded_once_) {
-            XLOGI("S4_BOOT_HUD rendered via %s (%ux%u, stage='%s', pct=%d%%)",
-                  used_jni ? "JNI" : "fallback", kHudWidth, kHudHeight,
-                  stage_line.c_str(), progress_pct);
+        if (!hud_uploaded_once_ || stage_line != last_logged_boot_stage_) {
+            if (stage_line.rfind("ERR:", 0) == 0) {
+                XLOGE("S4_BOOT_HUD rendered error via %s (%ux%u, stage='%s')",
+                      used_jni ? "JNI" : "fallback", kHudWidth, kHudHeight,
+                      stage_line.c_str());
+            } else {
+                XLOGI("S4_BOOT_HUD rendered via %s (%ux%u, stage='%s', pct=%d%%)",
+                      used_jni ? "JNI" : "fallback", kHudWidth, kHudHeight,
+                      stage_line.c_str(), progress_pct);
+            }
+            last_logged_boot_stage_ = stage_line;
         }
         hud_uploaded_once_ = true;
         last_hud_refresh_ns_ = now_ns;
@@ -1016,7 +1229,10 @@ void XrSessionHost::apply_recenter_locked(pico_xr_shm_t *shm,
                                           const pico_recenter_xform_t &xf,
                                           const char *reason) {
     recenter_xf_ = xf;
-    /* hand_hist_ stores raw app_space_ poses prior to recenter_xf_, so no reset needed. */
+    /* hand_hist_ stores raw app_space_ poses prior to recenter_xf_, so no reset needed.
+     * Invalidate VR-TAA history because virtual scene yaw rotates relative to physical STAGE. */
+    taa_hist_valid_[0] = false;
+    taa_hist_valid_[1] = false;
     recenter_seq_++;
     if (shm) {
         pico_atomic_store_u32(&shm->recenter_seq, recenter_seq_);
@@ -1201,12 +1417,22 @@ void XrSessionHost::poll_events(bool *out_exit_requested) {
                                                   reinterpret_cast<PFN_xrVoidFunction *>(&pfn_req_rr));
                             xrGetInstanceProcAddr(instance_, "xrGetDisplayRefreshRateFB",
                                                   reinterpret_cast<PFN_xrVoidFunction *>(&pfn_get_rr));
-                            if (pfn_req_rr) pfn_req_rr(session_, 72.0f);
-                            float cur = active_refresh_rate_;
-                            if (pfn_get_rr && XR_SUCCEEDED(pfn_get_rr(session_, &cur)) && cur > 1.0f) {
-                                active_refresh_rate_ = cur;
+                            XrResult rr_res = XR_ERROR_FUNCTION_UNSUPPORTED;
+                            if (pfn_req_rr) rr_res = pfn_req_rr(session_, target_refresh_hz_);
+                            float hw_cur = active_refresh_rate_;
+                            if (pfn_get_rr) {
+                                float q = active_refresh_rate_;
+                                if (XR_SUCCEEDED(pfn_get_rr(session_, &q)) && q > 1.0f) {
+                                    hw_cur = q;
+                                }
                             }
-                            XLOGI("Post-begin display refresh rate: %.2f Hz", active_refresh_rate_);
+                            if (XR_SUCCEEDED(rr_res)) {
+                                active_refresh_rate_ = target_refresh_hz_;
+                            } else {
+                                active_refresh_rate_ = hw_cur;
+                            }
+                            XLOGI("Post-begin display refresh rate (effective): %.2f Hz (hw_current=%.2f Hz, requested=%.1f Hz)",
+                                  active_refresh_rate_, hw_cur, target_refresh_hz_);
                         }
                     }
                 } else if (session_state_ == XR_SESSION_STATE_FOCUSED) {
@@ -1216,10 +1442,14 @@ void XrSessionHost::poll_events(bool *out_exit_requested) {
                     }
                 } else if (session_state_ == XR_SESSION_STATE_STOPPING) {
                     session_running_ = false;
+                    taa_hist_valid_[0] = false;
+                    taa_hist_valid_[1] = false;
                     xrEndSession(session_);
                 } else if (session_state_ == XR_SESSION_STATE_EXITING ||
                            session_state_ == XR_SESSION_STATE_LOSS_PENDING) {
                     session_running_ = false;
+                    taa_hist_valid_[0] = false;
+                    taa_hist_valid_[1] = false;
                     if (out_exit_requested) *out_exit_requested = true;
                 }
                 break;
@@ -1240,9 +1470,11 @@ void XrSessionHost::poll_events(bool *out_exit_requested) {
             }
             case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
                 const auto *rc = reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB *>(&ev);
-                active_refresh_rate_ = rc->toDisplayRefreshRate;
-                XLOGI("Display refresh rate changed: %.2f -> %.2f Hz",
-                      rc->fromDisplayRefreshRate, rc->toDisplayRefreshRate);
+                if (std::fabs(rc->toDisplayRefreshRate - target_refresh_hz_) < 1.5f) {
+                    active_refresh_rate_ = rc->toDisplayRefreshRate;
+                }
+                XLOGI("Display refresh rate changed: %.2f -> %.2f Hz (effective=%.2f Hz)",
+                      rc->fromDisplayRefreshRate, rc->toDisplayRefreshRate, active_refresh_rate_);
                 break;
             }
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
@@ -1492,7 +1724,33 @@ void XrSessionHost::sample_inputs(XrTime predicted_time, pico_frame_state_t *out
 
     /* Sample XR_EXT_eye_gaze_interaction in VIEW space -> per-eye NDC */
     std::memset(&out_fs->gaze, 0, sizeof(out_fs->gaze));
-    if (eye_gaze_supported_ && gaze_space_ != XR_NULL_HANDLE && gaze_action_ != XR_NULL_HANDLE) {
+    if (qa_harness_enabled_ && qa_frozen_valid_) {
+        /* Step 0 QA harness: deterministic synthetic eye gaze in VIEW space */
+        const float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+        float hy = 0.5f * (-qa_gaze_yaw_deg_ * kDeg2Rad);
+        float hp = 0.5f * (qa_gaze_pitch_deg_ * kDeg2Rad);
+        pico_quat_t qy = {0.0f, std::sin(hy), 0.0f, std::cos(hy)};
+        pico_quat_t qp = {std::sin(hp), 0.0f, 0.0f, std::cos(hp)};
+        out_fs->gaze.gaze_pose_view_space.orientation = pico_quat_normalize(pico_quat_mul(qy, qp));
+        out_fs->gaze.gaze_pose_view_space.flags =
+            PICO_POSE_ORIENTATION_VALID | PICO_POSE_ORIENTATION_TRACKED;
+        int ok0 = pico_project_gaze_to_eye_ndc_vergence(&out_fs->gaze.gaze_pose_view_space,
+                                                        &out_fs->views[0].fov, -0.032f,
+                                                        gaze_vergence_diopters_,
+                                                        &out_fs->gaze.ndc_x[0],
+                                                        &out_fs->gaze.ndc_y[0]);
+        int ok1 = pico_project_gaze_to_eye_ndc_vergence(&out_fs->gaze.gaze_pose_view_space,
+                                                        &out_fs->views[1].fov, +0.032f,
+                                                        gaze_vergence_diopters_,
+                                                        &out_fs->gaze.ndc_x[1],
+                                                        &out_fs->gaze.ndc_y[1]);
+        if (ok0 && ok1) {
+            out_fs->gaze.valid = 1;
+            out_fs->gaze.tracked = 1;
+            out_fs->gaze.confidence = 1.0f;
+            out_fs->gaze.sample_time_ns = predicted_time;
+        }
+    } else if (eye_gaze_supported_ && gaze_space_ != XR_NULL_HANDLE && gaze_action_ != XR_NULL_HANDLE) {
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
         gi.action = gaze_action_;
         XrActionStatePose gaze_pose_state{XR_TYPE_ACTION_STATE_POSE};
@@ -1506,21 +1764,62 @@ void XrSessionHost::sample_inputs(XrTime predicted_time, pico_frame_state_t *out
         if (action_active &&
             XR_SUCCEEDED(xrLocateSpace(gaze_space_, view_space_, predicted_time, &gaze_loc)) &&
             (gaze_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
-            out_fs->gaze.gaze_pose_view_space = xr_loc_to_pico_pose(gaze_loc, nullptr);
-            int ok0 = pico_project_gaze_to_eye_ndc(&out_fs->gaze.gaze_pose_view_space,
-                                                   &out_fs->views[0].fov,
-                                                   &out_fs->gaze.ndc_x[0],
-                                                   &out_fs->gaze.ndc_y[0]);
-            int ok1 = pico_project_gaze_to_eye_ndc(&out_fs->gaze.gaze_pose_view_space,
-                                                   &out_fs->views[1].fov,
-                                                   &out_fs->gaze.ndc_x[1],
-                                                   &out_fs->gaze.ndc_y[1]);
+            pico_pose_t gaze_pose = xr_loc_to_pico_pose(gaze_loc, nullptr);
+            pico_quat_t raw_q = pico_quat_normalize(gaze_pose.orientation);
+            if (gaze_deadband_deg_ > 0.01f) {
+                if (!gaze_filter_has_state_) {
+                    gaze_filtered_ori_ = raw_q;
+                    gaze_filter_has_state_ = true;
+                } else {
+                    float dot = raw_q.x * gaze_filtered_ori_.x + raw_q.y * gaze_filtered_ori_.y +
+                                raw_q.z * gaze_filtered_ori_.z + raw_q.w * gaze_filtered_ori_.w;
+                    if (dot < 0.0f) {
+                        raw_q = {-raw_q.x, -raw_q.y, -raw_q.z, -raw_q.w};
+                        dot = -dot;
+                    }
+                    dot = std::max(-1.0f, std::min(1.0f, dot));
+                    float ang_deg = 2.0f * std::acos(dot) * (180.0f / 3.14159265358979323846f);
+                    double dt_s = (gaze_last_sample_ns_ > 0 && predicted_time > gaze_last_sample_ns_)
+                                      ? static_cast<double>(predicted_time - gaze_last_sample_ns_) / 1e9
+                                      : (1.0 / std::max(60.0f, active_refresh_rate_));
+                    float deg_per_s = (dt_s > 1e-4) ? static_cast<float>(ang_deg / dt_s) : 0.0f;
+                    if (deg_per_s >= 25.0f || ang_deg >= 2.5f * gaze_deadband_deg_) {
+                        gaze_filtered_ori_ = raw_q; /* Ballistic saccade: zero-lag bypass */
+                    } else if (ang_deg >= gaze_deadband_deg_) {
+                        const float alpha = 0.25f;
+                        pico_quat_t blended{
+                            gaze_filtered_ori_.x + alpha * (raw_q.x - gaze_filtered_ori_.x),
+                            gaze_filtered_ori_.y + alpha * (raw_q.y - gaze_filtered_ori_.y),
+                            gaze_filtered_ori_.z + alpha * (raw_q.z - gaze_filtered_ori_.z),
+                            gaze_filtered_ori_.w + alpha * (raw_q.w - gaze_filtered_ori_.w)};
+                        gaze_filtered_ori_ = pico_quat_normalize(blended);
+                    }
+                }
+                gaze_last_sample_ns_ = predicted_time;
+                gaze_pose.orientation = gaze_filtered_ori_;
+            }
+            out_fs->gaze.gaze_pose_view_space = gaze_pose;
+            int ok0 = pico_project_gaze_to_eye_ndc_vergence(&out_fs->gaze.gaze_pose_view_space,
+                                                            &out_fs->views[0].fov, -0.032f,
+                                                            gaze_vergence_diopters_,
+                                                            &out_fs->gaze.ndc_x[0],
+                                                            &out_fs->gaze.ndc_y[0]);
+            int ok1 = pico_project_gaze_to_eye_ndc_vergence(&out_fs->gaze.gaze_pose_view_space,
+                                                            &out_fs->views[1].fov, +0.032f,
+                                                            gaze_vergence_diopters_,
+                                                            &out_fs->gaze.ndc_x[1],
+                                                            &out_fs->gaze.ndc_y[1]);
             if (ok0 && ok1) {
                 out_fs->gaze.valid = 1;
                 out_fs->gaze.tracked =
                     (gaze_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) ? 1u : 0u;
                 out_fs->gaze.confidence = out_fs->gaze.tracked ? 1.0f : 0.5f;
                 out_fs->gaze.sample_time_ns = gaze_sample.time;
+                if (gaze_sample.time > 0 && predicted_time > gaze_sample.time &&
+                    sess_gaze_age_ms_.size() < 50000) {
+                    sess_gaze_age_ms_.push_back(
+                        static_cast<double>(predicted_time - gaze_sample.time) / 1e6);
+                }
             }
         }
     }
@@ -1749,6 +2048,132 @@ void XrSessionHost::dump_stall_diagnostics(int64_t duration_ms) {
           diag_path.c_str(), (long long)duration_ms, matched_procs);
 }
 
+void XrSessionHost::load_qa_visual_harness() {
+    qa_harness_enabled_ = false;
+    qa_anchor_frame_ = 0;
+    qa_burst_frames_ = 0;
+    qa_amp_yaw_deg_ = 0.12;
+    qa_amp_pitch_deg_ = 0.09;
+    qa_gaze_yaw_deg_ = 0.0f;
+    qa_gaze_pitch_deg_ = 0.0f;
+    qa_frozen_valid_ = false;
+    qa_start_seq_ = 0;
+    qa_captured_count_ = 0;
+    qa_flushed_ = false;
+    qa_ram_ring_.clear();
+    qa_captured_meta_.clear();
+
+    if (files_dir_.empty()) return;
+#if !defined(PLYX_DEBUG_APK) || (PLYX_DEBUG_APK == 0)
+    return; /* Release APKs never activate head-freezing QA capture harness */
+#else
+    std::string path = files_dir_ + "/qa_visual_harness";
+    FILE *f = std::fopen(path.c_str(), "r");
+    if (!f) return;
+
+    char buf[256] = {};
+    if (std::fgets(buf, sizeof(buf), f)) {
+        unsigned long long anchor = 0;
+        unsigned int burst = 0;
+        double yaw_deg = 0.12;
+        double pitch_deg = 0.09;
+        float gaze_yaw = 0.0f;
+        float gaze_pitch = 0.0f;
+        int n = std::sscanf(buf, "%llu %u %lf %lf %f %f",
+                            &anchor, &burst, &yaw_deg, &pitch_deg, &gaze_yaw, &gaze_pitch);
+        if (n >= 2 && burst > 0) {
+            qa_harness_enabled_ = true;
+            qa_anchor_frame_ = static_cast<uint64_t>(anchor);
+            qa_burst_frames_ = std::min<uint32_t>(burst, 32u);
+            qa_amp_yaw_deg_ = std::max(0.0, std::min(5.0, yaw_deg));
+            qa_amp_pitch_deg_ = std::max(0.0, std::min(5.0, pitch_deg));
+            qa_gaze_yaw_deg_ = std::max(-35.0f, std::min(35.0f, gaze_yaw));
+            qa_gaze_pitch_deg_ = std::max(-35.0f, std::min(35.0f, gaze_pitch));
+            XLOGI("S4_QA_HARNESS enabled anchor=%llu burst=%u amp=(%.3f,%.3f)deg gaze=(%.1f,%.1f)deg",
+                  (unsigned long long)qa_anchor_frame_, qa_burst_frames_,
+                  qa_amp_yaw_deg_, qa_amp_pitch_deg_, qa_gaze_yaw_deg_, qa_gaze_pitch_deg_);
+        }
+    }
+    std::fclose(f);
+#endif
+}
+
+void XrSessionHost::flush_qa_burst_async() {
+    if (qa_flushed_ || qa_captured_meta_.empty()) return;
+    qa_flushed_ = true;
+
+    std::string out_dir = files_dir_ + "/qa_burst";
+    std::vector<uint8_t> ring = std::move(qa_ram_ring_);
+    std::vector<QaCapturedFrameMeta> metas = std::move(qa_captured_meta_);
+    uint32_t stride_w = eye_width_;
+    uint32_t stride_h = eye_height_;
+    float fov_l = qa_frozen_views_[0].fov.angleLeft;
+    float fov_r = qa_frozen_views_[0].fov.angleRight;
+    float fov_u = qa_frozen_views_[0].fov.angleUp;
+    float fov_d = qa_frozen_views_[0].fov.angleDown;
+    float vergence_d = gaze_vergence_diopters_;
+    float refresh_hz = active_refresh_rate_;
+
+    std::thread([out_dir, ring = std::move(ring), metas = std::move(metas),
+                 stride_w, stride_h, fov_l, fov_r, fov_u, fov_d, vergence_d, refresh_hz]() {
+        mkdir(out_dir.c_str(), 0755);
+        const size_t slot_bytes = static_cast<size_t>(stride_w) * static_cast<size_t>(stride_h) * 4u;
+        std::string manifest_tmp = out_dir + "/manifest.json.tmp";
+        std::string manifest_path = out_dir + "/manifest.json";
+        FILE *mf = std::fopen(manifest_tmp.c_str(), "w");
+        if (mf) {
+            std::fprintf(mf,
+                "{\n"
+                "  \"eye_width\": %u,\n"
+                "  \"eye_height\": %u,\n"
+                "  \"refresh_hz\": %.2f,\n"
+                "  \"gaze_vergence_diopters\": %.3f,\n"
+                "  \"fov\": {\"left\": %.6f, \"right\": %.6f, \"up\": %.6f, \"down\": %.6f},\n"
+                "  \"frames\": [\n",
+                stride_w, stride_h, refresh_hz, vergence_d, fov_l, fov_r, fov_u, fov_d);
+        }
+        for (size_t i = 0; i < metas.size(); ++i) {
+            const auto &m = metas[i];
+            size_t frame_bytes = static_cast<size_t>(m.width) * static_cast<size_t>(m.height) * 4u;
+            size_t off = i * slot_bytes;
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "frame_%02zu.raw", i);
+            std::string fpath = out_dir + "/" + fname;
+            if (off + frame_bytes <= ring.size()) {
+                FILE *rf = std::fopen(fpath.c_str(), "wb");
+                if (rf) {
+                    std::fwrite(ring.data() + off, 1, frame_bytes, rf);
+                    std::fclose(rf);
+                }
+            }
+            if (mf) {
+                std::fprintf(mf,
+                    "    {\"file\": \"%s\", \"frame_seq\": %llu, \"width\": %u, \"height\": %u, "
+                    "\"guest_width\": %u, \"guest_height\": %u, "
+                    "\"delta_yaw_rad\": %.9f, \"delta_pitch_rad\": %.9f, "
+                    "\"gaze_ndc_x\": %.5f, \"gaze_ndc_y\": %.5f}%s\n",
+                    fname, (unsigned long long)m.frame_seq, m.width, m.height,
+                    m.guest_width > 0 ? m.guest_width : m.width,
+                    m.guest_height > 0 ? m.guest_height : m.height,
+                    m.delta_yaw_rad, m.delta_pitch_rad, m.gaze_ndc_x, m.gaze_ndc_y,
+                    (i + 1 < metas.size()) ? "," : "");
+            }
+        }
+        if (mf) {
+            std::fprintf(mf, "  ]\n}\n");
+            std::fclose(mf);
+            std::rename(manifest_tmp.c_str(), manifest_path.c_str());
+        }
+        std::string done_path = out_dir + "/DONE";
+        FILE *df = std::fopen(done_path.c_str(), "w");
+        if (df) {
+            std::fprintf(df, "%zu\n", metas.size());
+            std::fclose(df);
+        }
+        XLOGI("S4_QA_BURST_FLUSHED count=%zu dir=%s", metas.size(), out_dir.c_str());
+    }).detach();
+}
+
 void XrSessionHost::publish_frame_state(pico_xr_shm_t *shm, XrTime display_time,
                                         XrDuration display_period, int64_t t_pose_ns,
                                         XrView out_views[PICO_EYE_COUNT],
@@ -1784,7 +2209,7 @@ void XrSessionHost::publish_frame_state(pico_xr_shm_t *shm, XrTime display_time,
 
     /* Snapshot exact recenter_xf_ for this frame_seq_ so xrEndFrame can inverse-transform
      * render_views[e].pose back to raw app_space_ even if a recenter occurs mid-flight! */
-    recenter_ring_[seq32 & PICO_RING_MASK] = {frame_seq_, recenter_xf_};
+    recenter_ring_[seq32 & PICO_RING_MASK] = {frame_seq_, recenter_seq_, recenter_xf_};
 
     /* D1 3-slot ownership invariant:
      *   - last_presented_slot_ is pinned by host for ATW repeat (NEVER recommended to guest).
@@ -1821,12 +2246,68 @@ void XrSessionHost::publish_frame_state(pico_xr_shm_t *shm, XrTime display_time,
     local_fs.eye_width = eye_width_;
     local_fs.eye_height = eye_height_;
     local_fs.refresh_rate_hz_x100 = static_cast<uint32_t>(active_refresh_rate_ * 100.0f);
+    local_fs.last_gpu_us = last_measured_gpu_us_;
     local_fs.host_flags = PICO_HOST_SESSION_RUNNING |
                           (is_session_focused() ? PICO_HOST_SESSION_FOCUSED : 0u) |
                           (eye_gaze_supported_ ? PICO_HOST_EYE_GAZE_SUPPORTED : 0u) |
                           (active_refresh_rate_ >= 71.5f && active_refresh_rate_ <= 72.5f
                                ? PICO_HOST_REFRESH_72HZ_ACTIVE : 0u);
     pico_pose_t raw_hmd = xr_loc_to_pico_pose(hmd_loc, &hmd_vel);
+
+    /* Step 0: Optional deterministic QA pose freeze + pure-rotation micro-jitter */
+    double qa_dyaw = 0.0;
+    double qa_dpitch = 0.0;
+    if (qa_harness_enabled_ && guest_frames_ >= qa_anchor_frame_) {
+        if (!qa_frozen_valid_) {
+            qa_frozen_valid_ = true;
+            qa_start_seq_ = frame_seq_;
+            qa_frozen_hmd_ = raw_hmd;
+            qa_frozen_views_[0] = out_views[0];
+            qa_frozen_views_[1] = out_views[1];
+            const size_t need = static_cast<size_t>(qa_burst_frames_) *
+                                static_cast<size_t>(eye_width_) *
+                                static_cast<size_t>(eye_height_) * 4u;
+            qa_ram_ring_.assign(need, 0u);
+            qa_captured_meta_.clear();
+            qa_captured_meta_.reserve(qa_burst_frames_);
+            XLOGI("S4_QA_HARNESS frozen at frame_seq=%llu guest_frames=%llu ring_mb=%.1f",
+                  (unsigned long long)frame_seq_, (unsigned long long)guest_frames_,
+                  static_cast<double>(need) / (1024.0 * 1024.0));
+        }
+        const double kPi = 3.14159265358979323846;
+        const double k = static_cast<double>(frame_seq_ - qa_start_seq_);
+        qa_dyaw = (qa_amp_yaw_deg_ * kPi / 180.0) * std::sin(2.0 * kPi * k / 12.0);
+        qa_dpitch = (qa_amp_pitch_deg_ * kPi / 180.0) * std::cos(2.0 * kPi * k / 16.0);
+        pico_quat_t qy = {0.0f, static_cast<float>(std::sin(0.5 * qa_dyaw)), 0.0f,
+                          static_cast<float>(std::cos(0.5 * qa_dyaw))};
+        pico_quat_t qp = {static_cast<float>(std::sin(0.5 * qa_dpitch)), 0.0f, 0.0f,
+                          static_cast<float>(std::cos(0.5 * qa_dpitch))};
+        pico_quat_t q_delta = pico_quat_normalize(pico_quat_mul(qy, qp));
+
+        raw_hmd = qa_frozen_hmd_;
+        raw_hmd.orientation = pico_quat_normalize(pico_quat_mul(q_delta, qa_frozen_hmd_.orientation));
+        raw_hmd.linear_velocity = {0.0f, 0.0f, 0.0f};
+        raw_hmd.angular_velocity = {0.0f, 0.0f, 0.0f};
+        for (int e = 0; e < PICO_EYE_COUNT; ++e) {
+            out_views[e] = qa_frozen_views_[e];
+            pico_quat_t eq = {qa_frozen_views_[e].pose.orientation.x,
+                              qa_frozen_views_[e].pose.orientation.y,
+                              qa_frozen_views_[e].pose.orientation.z,
+                              qa_frozen_views_[e].pose.orientation.w};
+            pico_quat_t neq = pico_quat_normalize(pico_quat_mul(q_delta, eq));
+            out_views[e].pose.orientation = {neq.x, neq.y, neq.z, neq.w};
+            pico_vec3_t rel = {
+                qa_frozen_views_[e].pose.position.x - qa_frozen_hmd_.position.x,
+                qa_frozen_views_[e].pose.position.y - qa_frozen_hmd_.position.y,
+                qa_frozen_views_[e].pose.position.z - qa_frozen_hmd_.position.z};
+            pico_vec3_t rot = pico_quat_rotate(q_delta, rel);
+            out_views[e].pose.position = {
+                qa_frozen_hmd_.position.x + rot.x,
+                qa_frozen_hmd_.position.y + rot.y,
+                qa_frozen_hmd_.position.z + rot.z};
+        }
+    }
+
     local_fs.hmd_pose = pico_recenter_apply_pose(&recenter_xf_, &raw_hmd);
 
     for (int e = 0; e < PICO_EYE_COUNT; ++e) {
@@ -1845,6 +2326,24 @@ void XrSessionHost::publish_frame_state(pico_xr_shm_t *shm, XrTime display_time,
     }
 
     sample_inputs(display_time, &local_fs);
+    for (int e = 0; e < PICO_EYE_COUNT; ++e) {
+        if (local_fs.gaze.valid != 0) {
+            last_gaze_ndc_x_[e] = local_fs.gaze.ndc_x[e];
+            last_gaze_ndc_y_[e] = local_fs.gaze.ndc_y[e];
+        } else {
+            last_gaze_ndc_x_[e] = 0.0f;
+            last_gaze_ndc_y_[e] = 0.0f;
+        }
+    }
+    gaze_ring_[seq32 & PICO_RING_MASK] = {
+        frame_seq_,
+        {last_gaze_ndc_x_[0], last_gaze_ndc_x_[1]},
+        {last_gaze_ndc_y_[0], last_gaze_ndc_y_[1]}};
+    if (qa_harness_enabled_ && qa_frozen_valid_) {
+        qa_pose_ring_[seq32 & PICO_RING_MASK] = {
+            frame_seq_, qa_dyaw, qa_dpitch,
+            local_fs.gaze.ndc_x[0], local_fs.gaze.ndc_y[0]};
+    }
     apply_haptics(shm);
     if (out_gaze_valid) *out_gaze_valid = (local_fs.gaze.valid != 0);
 
@@ -1858,9 +2357,120 @@ void XrSessionHost::publish_frame_state(pico_xr_shm_t *shm, XrTime display_time,
     }
 }
 
+void XrSessionHost::close_pending_gpu_fences() {
+    for (int i = 0; i < kPendingGpuFenceSlots; ++i) {
+        if (pending_gpu_fences_[i].fd >= 0) {
+            close(pending_gpu_fences_[i].fd);
+            pending_gpu_fences_[i].fd = -1;
+        }
+        pending_gpu_fences_[i].frame_seq = 0;
+        pending_gpu_fences_[i].guest_render_start_ns = 0;
+        pending_gpu_fences_[i].guest_submit_ns = 0;
+    }
+}
+
+void XrSessionHost::enqueue_pending_gpu_fence(int src_sync_fd, uint64_t frame_seq,
+                                              int64_t guest_render_start_ns,
+                                              int64_t guest_submit_ns) {
+    if (src_sync_fd < 0) return;
+    int dup_fd = fcntl(src_sync_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return;
+    int slot = pending_gpu_fence_head_;
+    pending_gpu_fence_head_ = (pending_gpu_fence_head_ + 1) % kPendingGpuFenceSlots;
+    if (pending_gpu_fences_[slot].fd >= 0) {
+        close(pending_gpu_fences_[slot].fd);
+    }
+    pending_gpu_fences_[slot].fd = dup_fd;
+    pending_gpu_fences_[slot].frame_seq = frame_seq;
+    pending_gpu_fences_[slot].guest_render_start_ns = guest_render_start_ns;
+    pending_gpu_fences_[slot].guest_submit_ns = guest_submit_ns;
+}
+
+void XrSessionHost::drain_pending_gpu_fences() {
+    /* Process in chronological order (oldest slot first) so last_gpu_done_ns_ advances monotonically */
+    for (int step = 0; step < kPendingGpuFenceSlots; ++step) {
+        int slot = (pending_gpu_fence_head_ + step) % kPendingGpuFenceSlots;
+        auto &s = pending_gpu_fences_[slot];
+        if (s.fd < 0) continue;
+
+        struct pollfd pfd{};
+        pfd.fd = s.fd;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 0);
+        if (prc <= 0) continue;
+        if ((pfd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) == 0) continue;
+
+        if ((pfd.revents & POLLIN) != 0) {
+            struct sync_file_info info{};
+            if (ioctl(s.fd, SYNC_IOC_FILE_INFO, &info) == 0) {
+                uint64_t max_ts_ns = 0;
+                if (info.num_fences > 0 && info.num_fences <= 16u) {
+                    struct sync_fence_info finfos[16]{};
+                    struct sync_file_info info2{};
+                    info2.num_fences = info.num_fences;
+                    info2.sync_fence_info = reinterpret_cast<uintptr_t>(finfos);
+                    if (ioctl(s.fd, SYNC_IOC_FILE_INFO, &info2) == 0) {
+                        const uint32_t got = std::min<uint32_t>(info2.num_fences, 16u);
+                        for (uint32_t i = 0; i < got; ++i) {
+                            if (finfos[i].status > 0 && finfos[i].timestamp_ns > max_ts_ns) {
+                                max_ts_ns = finfos[i].timestamp_ns;
+                            }
+                        }
+                    }
+                }
+                if (max_ts_ns > 0 && max_ts_ns <= static_cast<uint64_t>(INT64_MAX)) {
+                    /* With vulkan_batch_submits 1, Source 2 submits the frame's GPU batch right
+                     * before IVRCompositor::Submit (guest_submit_ns), so exclude CPU recording time
+                     * and avoid double-counting compositor headroom already reserved by Source 2's
+                     * 87% target GPU ceiling. */
+                    const int64_t submit_est_ns =
+                        (s.guest_submit_ns > s.guest_render_start_ns)
+                            ? std::max<int64_t>(s.guest_render_start_ns,
+                                                s.guest_submit_ns - 350000LL)
+                            : s.guest_render_start_ns;
+                    const int64_t start_ns =
+                        std::max<int64_t>(submit_est_ns, last_gpu_done_ns_);
+                    if (submit_est_ns > 0 && start_ns > 0 &&
+                        max_ts_ns > static_cast<uint64_t>(start_ns)) {
+                        const double guest_gpu_ms =
+                            static_cast<double>(max_ts_ns - static_cast<uint64_t>(start_ns)) * 1e-6;
+                        if (guest_gpu_ms >= 0.3 && guest_gpu_ms <= 80.0) {
+                            const double total_gpu_ms = guest_gpu_ms;
+                            ema_gpu_ms_ = (ema_gpu_ms_ > 0.1)
+                                              ? (0.35 * total_gpu_ms + 0.65 * ema_gpu_ms_)
+                                              : total_gpu_ms;
+                            const double clamped_ms = std::max(1.0, std::min(50.0, ema_gpu_ms_));
+                            last_measured_gpu_us_ =
+                                static_cast<uint32_t>(std::lround(clamped_ms * 1000.0));
+                            win_gpu_ms_.push_back(total_gpu_ms);
+                            if (sess_gpu_ms_.size() < 100000) {
+                                sess_gpu_ms_.push_back(total_gpu_ms);
+                            }
+                        }
+                    }
+                    if (static_cast<int64_t>(max_ts_ns) > last_gpu_done_ns_) {
+                        last_gpu_done_ns_ = static_cast<int64_t>(max_ts_ns);
+                    }
+                }
+            } else if (!gpu_fence_ioctl_warned_) {
+                gpu_fence_ioctl_warned_ = true;
+                XLOGW("SYNC_IOC_FILE_INFO failed (errno=%d); falling back to guest active_ms timing",
+                      errno);
+            }
+        }
+
+        close(s.fd);
+        s.fd = -1;
+        s.frame_seq = 0;
+        s.guest_render_start_ns = 0;
+        s.guest_submit_ns = 0;
+    }
+}
+
 void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_connected,
                                const AudioConsumer *audio) {
     if (!session_running_) return;
+    drain_pending_gpu_fences();
 
     XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState frame_state{XR_TYPE_FRAME_STATE};
@@ -1880,6 +2490,8 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
 
     if (!frame_state.shouldRender) {
         early_published_seq_ = 0;
+        taa_hist_valid_[0] = false;
+        taa_hist_valid_[1] = false;
         XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
         end_info.displayTime = frame_state.predictedDisplayTime;
         end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -1906,6 +2518,21 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
         early_published_seq_ = 0;
         ever_had_submit_ = false;
         last_fresh_submit_ns_ = 0;
+        taa_hist_valid_[0] = false;
+        taa_hist_valid_[1] = false;
+        prev_taa_seq_[0] = 0;
+        prev_taa_seq_[1] = 0;
+        prev_taa_w_[0] = 0;
+        prev_taa_w_[1] = 0;
+        prev_taa_h_[0] = 0;
+        prev_taa_h_[1] = 0;
+        for (int i = 0; i < PICO_RING_SLOTS; ++i) {
+            gaze_ring_[i] = {};
+        }
+        close_pending_gpu_fences();
+        last_gpu_done_ns_ = 0;
+        ema_gpu_ms_ = 0.0;
+        last_measured_gpu_us_ = 0;
         if (loading_transition_active_) {
             int64_t dur_ms = (t_wait_done - loading_transition_enter_ns_) / 1000000LL;
             XLOGI("S4_LOADING_TRANSITION state=exit reason=guest_disconnect duration_ms=%lld",
@@ -1943,6 +2570,7 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
     int64_t t_guest_submit_wake = 0;
     pico_submit_state_t present_sub{};
     pico_recenter_xform_t present_xform = recenter_xf_;
+    uint32_t present_recenter_seq = recenter_seq_;
     int sync_fds[PICO_EYE_COUNT] = {-1, -1};
 
     if (shm) {
@@ -1954,9 +2582,13 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
              * (cur > last_consumed_submit_seq32_), preserving D1 zero-black-flash while
              * snapping back to 0-frame lag on the next tick. */
             const int64_t deadline = t_wait_done + guest_wait_timeout_ns_;
-            const int64_t late_refresh_at = deadline - 5500000LL; /* ~5.5 ms before deadline */
+            const int64_t period_ms = std::max<int64_t>(8LL, (period_ns + 500000LL) / 1000000LL);
+            const int64_t late_refresh_margin_ns =
+                std::min<int64_t>(5500000LL, (period_ns * 40LL) / 100LL);
+            const int64_t late_refresh_at = deadline - late_refresh_margin_ns;
             const bool enable_late_refresh =
-                (launch_mode_ == "hlvr") && (wake_lead_ms_ >= 12u) &&
+                (launch_mode_ == "hlvr") &&
+                (static_cast<int64_t>(wake_lead_ms_) >= period_ms - 2LL) &&
                 !loading_transition_active_ && test_input_entries_.empty() &&
                 (late_refresh_at > t_wait_done + 1000000LL);
             bool did_late_refresh = false;
@@ -1994,8 +2626,11 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
                     present_sub = cand;
                     const auto &snap =
                         recenter_ring_[static_cast<uint32_t>(cand.frame_seq) & PICO_RING_MASK];
-                    present_xform = (snap.frame_seq == cand.frame_seq) ? snap.xform : recenter_xf_;
+                    const bool snap_ok = (snap.frame_seq == cand.frame_seq);
+                    present_xform = snap_ok ? snap.xform : recenter_xf_;
+                    present_recenter_seq = snap_ok ? snap.recenter_seq : recenter_seq_;
                     last_valid_sub_xform_ = present_xform;
+                    last_valid_sub_recenter_seq_ = present_recenter_seq;
                     last_consumed_submit_seq32_ = cur_sub;
                     last_consumed_submit_seq64_ = cand.frame_seq;
                     last_valid_sub_ = cand;
@@ -2066,10 +2701,13 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
     const bool guest_loading_flag = (guest_flags & PICO_GUEST_FLAG_LOADING) != 0;
     const bool submit_stalled = ever_had_submit_ && (last_fresh_submit_ns_ > 0) &&
                                 ((now_after_wait - last_fresh_submit_ns_) > 300000000LL);
-    const bool in_loading_transition = ever_had_submit_ && (guest_loading_flag || submit_stalled);
+    const bool in_loading_transition = !guest_fatal_error_ && ever_had_submit_ &&
+                                       (guest_loading_flag || submit_stalled);
 
     if (in_loading_transition && !loading_transition_active_) {
         loading_transition_active_ = true;
+        taa_hist_valid_[0] = false;
+        taa_hist_valid_[1] = false;
         loading_transition_enter_ns_ = now_after_wait;
         loading_transition_reason_ = guest_loading_flag ? "guest_flag" : "submit_stall_300ms";
         loading_stall_diag_dumped_ = false;
@@ -2083,6 +2721,8 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
         XLOGI("S4_LOADING_TRANSITION state=exit reason=%s duration_ms=%lld",
               loading_transition_reason_.c_str(), (long long)dur_ms);
         loading_transition_active_ = false;
+        taa_hist_valid_[0] = false;
+        taa_hist_valid_[1] = false;
         loading_stall_diag_dumped_ = false;
         loading_hud_uploaded_ = false;
         compositor_.release_hud_staging();
@@ -2123,6 +2763,7 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
     if (shm && guest_connected && !guest_submitted && has_last_valid_sub_ && !in_loading_transition) {
         present_sub = last_valid_sub_;
         present_xform = last_valid_sub_xform_;
+        present_recenter_seq = last_valid_sub_recenter_seq_;
         using_repeat_frame = true;
         repeated_frames_++;
     }
@@ -2130,7 +2771,17 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
     /* Acquire OpenXR swapchain images, 1-blit from guest DMA-BUF (or ATW repeat / calm clear), release */
     XrCompositionLayerProjectionView proj_views[PICO_EYE_COUNT]{};
     bool blit_ok = true;
-    const bool present_stereo = !in_loading_transition && (guest_submitted || using_repeat_frame);
+    const bool present_stereo = !guest_fatal_error_ && !in_loading_transition &&
+                                (guest_submitted || using_repeat_frame);
+
+    if (present_stereo && guest_submitted) {
+        const int src_sfd = (sync_fds[1] >= 0) ? sync_fds[1] : sync_fds[0];
+        if (src_sfd >= 0) {
+            enqueue_pending_gpu_fence(src_sfd, present_sub.frame_seq,
+                                      present_sub.guest_render_start_ns,
+                                      present_sub.guest_submit_ns);
+        }
+    }
 
     for (int e = 0; e < PICO_EYE_COUNT; ++e) {
         XrSwapchainImageAcquireInfo acq_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -2144,6 +2795,9 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
         XrSwapchainImageWaitInfo wait_img{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wait_img.timeout = 100000000LL; /* 100 ms */
         XrResult wait_xr = xrWaitSwapchainImage(swapchains_[e].handle, &wait_img);
+
+        int32_t active_w = static_cast<int32_t>(swapchains_[e].width);
+        int32_t active_h = static_cast<int32_t>(swapchains_[e].height);
 
         if (wait_xr != XR_SUCCESS) {
             XLOGW("xrWaitSwapchainImage(eye=%d) returned %d; skipping write", e, wait_xr);
@@ -2159,11 +2813,170 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
                 if (!guest_submitted && sync_fds[e] >= 0) {
                     close(sync_fds[e]);
                 }
+
+                /* Wave 15.1: Match shader gaze_uv to the exact gaze NDC sent for present_sub.frame_seq
+                 * so the shader fovea/periphery ring stays 1:1 aligned with hardware FDM during saccades. */
+                const auto &gsnap =
+                    gaze_ring_[static_cast<uint32_t>(present_sub.frame_seq) & PICO_RING_MASK];
+                const float eff_gx = (gsnap.frame_seq == present_sub.frame_seq)
+                                         ? gsnap.ndc_x[e]
+                                         : last_gaze_ndc_x_[e];
+                const float eff_gy = (gsnap.frame_seq == present_sub.frame_seq)
+                                         ? gsnap.ndc_y[e]
+                                         : last_gaze_ndc_y_[e];
+                const float gaze_u = std::max(0.05f, std::min(0.95f, eff_gx * 0.5f + 0.5f));
+                const float gaze_v = std::max(0.05f, std::min(0.95f, 0.5f - eff_gy * 0.5f));
+                const bool use_soft_aa_view = compositor_.soft_aa_ready();
+                const VkFormat sc_fmt = compositor_.swapchain_format();
+                const bool sc_rgba8 = (sc_fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+                                       sc_fmt == VK_FORMAT_R8G8B8A8_UNORM);
+                const bool want_upscale_floor =
+                    use_soft_aa_view && (host_upscale_percent_ > 0u);
+                int32_t raw_cap_w = static_cast<int32_t>(eye_width_);
+                int32_t raw_cap_h = static_cast<int32_t>(eye_height_);
+                if (!flip_y && sc_rgba8 && b && b[2] > b[0] && b[3] > b[1]) {
+                    int32_t sx0 = static_cast<int32_t>(std::lround(b[0] * eye_width_));
+                    int32_t sy0 = static_cast<int32_t>(std::lround(b[1] * eye_height_));
+                    int32_t sx1 = static_cast<int32_t>(std::lround(b[2] * eye_width_));
+                    int32_t sy1 = static_cast<int32_t>(std::lround(b[3] * eye_height_));
+                    if (sx0 == 0 && sy0 == 0 && sx1 > 0 && sy1 > 0 &&
+                        sx1 <= static_cast<int32_t>(eye_width_) &&
+                        sy1 <= static_cast<int32_t>(eye_height_)) {
+                        raw_cap_w = sx1;
+                        raw_cap_h = sy1;
+                        if (want_upscale_floor) {
+                            uint32_t floor_w = (((rec_eye_w_ * host_upscale_percent_ + 50u) / 100u) + 16u) & ~31u;
+                            uint32_t floor_h = (((rec_eye_h_ * host_upscale_percent_ + 50u) / 100u) + 16u) & ~31u;
+                            floor_w = std::min<uint32_t>(swapchains_[e].width, std::max<uint32_t>(64u, floor_w));
+                            floor_h = std::min<uint32_t>(swapchains_[e].height, std::max<uint32_t>(64u, floor_h));
+                            active_w = std::min<int32_t>(static_cast<int32_t>(swapchains_[e].width),
+                                                         std::max<int32_t>(sx1, static_cast<int32_t>(floor_w)));
+                            active_h = std::min<int32_t>(static_cast<int32_t>(swapchains_[e].height),
+                                                         std::max<int32_t>(sy1, static_cast<int32_t>(floor_h)));
+                        } else if (sx1 <= active_w && sy1 <= active_h) {
+                            active_w = sx1;
+                            active_h = sy1;
+                        }
+                    }
+                }
+                if (e == 0) {
+                    /* Always log true guest render dimensions in S4_PERF res=WxH */
+                    last_active_eye_w_ = static_cast<uint32_t>(raw_cap_w);
+                    last_active_eye_h_ = static_cast<uint32_t>(raw_cap_h);
+                }
+
+                /* Wave 14: Build exact physical STAGE eye view & compute 3x3 rotational homography
+                 * for VR-TAA. On ATW repeat frames (!is_fresh_frame), disable TAA and preserve
+                 * prev_taa_view_ / taa_ping_ untouched so history stays uncorrupted. */
+                pico_view_t curr_view{};
+                if (present_sub.flags & PICO_SUBMIT_POSE_WITH_TEXTURE) {
+                    curr_view.pose = pico_recenter_unapply_pose(&present_xform,
+                                                                &present_sub.render_views[e].pose);
+                    curr_view.pose.flags |= (PICO_POSE_ORIENTATION_VALID | PICO_POSE_POSITION_VALID);
+                    curr_view.fov = present_sub.render_views[e].fov;
+                } else {
+                    curr_view.pose.orientation = {
+                        xr_views[e].pose.orientation.x, xr_views[e].pose.orientation.y,
+                        xr_views[e].pose.orientation.z, xr_views[e].pose.orientation.w};
+                    curr_view.pose.position = {
+                        xr_views[e].pose.position.x, xr_views[e].pose.position.y,
+                        xr_views[e].pose.position.z};
+                    curr_view.pose.flags = PICO_POSE_ORIENTATION_VALID | PICO_POSE_POSITION_VALID;
+                    curr_view.fov = {
+                        xr_views[e].fov.angleLeft, xr_views[e].fov.angleRight,
+                        xr_views[e].fov.angleUp, xr_views[e].fov.angleDown};
+                }
+
+                const bool is_fresh_frame = guest_submitted && (present_sub.frame_seq != prev_taa_seq_[e]);
+                float reproj_h[9] = {1.0f, 0.0f, 0.0f,
+                                     0.0f, 1.0f, 0.0f,
+                                     0.0f, 0.0f, 1.0f};
+                float eff_taa_alpha = 0.0f;
+                bool taa_valid = false;
+                const int read_ping = taa_ping_[e] & 1;
+                const int write_ping = read_ping ^ 1;
+                const uint32_t cur_view_w = static_cast<uint32_t>(active_w);
+                const uint32_t cur_view_h = static_cast<uint32_t>(active_h);
+                if (cur_view_w != prev_taa_w_[e] || cur_view_h != prev_taa_h_[e]) {
+                    taa_hist_valid_[e] = false;
+                }
+                if (is_fresh_frame && use_soft_aa_view && taa_alpha_ > 0.001f &&
+                    taa_hist_valid_[e] && present_recenter_seq == prev_taa_recenter_seq_[e]) {
+                    eff_taa_alpha = pico_compute_eye_reproj_homography(
+                        &prev_taa_view_[e], &curr_view, taa_alpha_, reproj_h);
+                    taa_valid = (eff_taa_alpha > 0.001f);
+                }
+
+                /* Step 0 / Wave 15: Zero-disk-I/O RAM-ring capture of left eye before sync_fd moves.
+                 * Captures exact 1:1 active viewport [0..active_w, 0..active_h] post-(FXAA10+TAA+CAS)
+                 * without mutating the live taa_hist_ ping-pong buffer. */
+                if (e == 0 && guest_submitted && qa_harness_enabled_ && qa_frozen_valid_ &&
+                    !qa_flushed_ && present_sub.frame_seq >= qa_start_seq_ + 2u &&
+                    qa_captured_count_ < qa_burst_frames_) {
+                    const size_t slot_bytes = static_cast<size_t>(eye_width_) *
+                                              static_cast<size_t>(eye_height_) * 4u;
+                    const size_t off = static_cast<size_t>(qa_captured_count_) * slot_bytes;
+                    const uint32_t cap_w = std::min<uint32_t>(cur_view_w, eye_width_);
+                    const uint32_t cap_h = std::min<uint32_t>(cur_view_h, eye_height_);
+                    if (off + static_cast<size_t>(cap_w) * static_cast<size_t>(cap_h) * 4u <=
+                        qa_ram_ring_.size()) {
+                        bool cap_ok = use_soft_aa_view
+                            ? compositor_.render_qa_post_rgba(
+                                  present_sub.slot_idx, 0, sfd, b, flip_y, gaze_u, gaze_v,
+                                  reproj_h, eff_taa_alpha, read_ping, taa_valid,
+                                  swapchains_[0].width, swapchains_[0].height,
+                                  cur_view_w, cur_view_h,
+                                  cap_w, cap_h, qa_ram_ring_.data() + off)
+                            : compositor_.readback_eye_slot_rgba(
+                                  present_sub.slot_idx, 0, sfd,
+                                  static_cast<uint32_t>(raw_cap_w), static_cast<uint32_t>(raw_cap_h),
+                                  qa_ram_ring_.data() + off);
+                        if (cap_ok) {
+                            const auto &qp = qa_pose_ring_[static_cast<uint32_t>(present_sub.frame_seq) & PICO_RING_MASK];
+                            QaCapturedFrameMeta meta{};
+                            meta.frame_seq = present_sub.frame_seq;
+                            meta.width = use_soft_aa_view ? cap_w : static_cast<uint32_t>(raw_cap_w);
+                            meta.height = use_soft_aa_view ? cap_h : static_cast<uint32_t>(raw_cap_h);
+                            meta.guest_width = static_cast<uint32_t>(raw_cap_w);
+                            meta.guest_height = static_cast<uint32_t>(raw_cap_h);
+                            if (qp.frame_seq == present_sub.frame_seq) {
+                                meta.delta_yaw_rad = qp.delta_yaw_rad;
+                                meta.delta_pitch_rad = qp.delta_pitch_rad;
+                                meta.gaze_ndc_x = qp.gaze_ndc_x;
+                                meta.gaze_ndc_y = qp.gaze_ndc_y;
+                            }
+                            qa_captured_meta_.push_back(meta);
+                            qa_captured_count_++;
+                            if (qa_captured_count_ >= qa_burst_frames_) {
+                                flush_qa_burst_async();
+                                /* Auto-unfreeze head pose and remove trigger file once burst completes */
+                                qa_harness_enabled_ = false;
+                                qa_frozen_valid_ = false;
+                                if (!files_dir_.empty()) {
+                                    std::remove((files_dir_ + "/qa_visual_harness").c_str());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                bool wrote_taa_hist = false;
                 eye_ok = compositor_.blit_slot_to_swapchain(
                     present_sub.slot_idx, e, dst_img,
                     swapchains_[e].width, swapchains_[e].height,
-                    b, flip_y, sfd);
+                    b, flip_y, sfd, gaze_u, gaze_v,
+                    reproj_h, eff_taa_alpha, read_ping, write_ping, taa_valid,
+                    &wrote_taa_hist, cur_view_w, cur_view_h);
                 sync_fds[e] = -1; /* Ownership transferred */
+                if (eye_ok && is_fresh_frame && wrote_taa_hist) {
+                    taa_ping_[e] = write_ping;
+                    prev_taa_view_[e] = curr_view;
+                    prev_taa_seq_[e] = present_sub.frame_seq;
+                    prev_taa_recenter_seq_[e] = present_recenter_seq;
+                    prev_taa_w_[e] = cur_view_w;
+                    prev_taa_h_[e] = cur_view_h;
+                    taa_hist_valid_[e] = true;
+                }
             } else if (in_loading_transition) {
                 if (sync_fds[e] >= 0) { close(sync_fds[e]); sync_fds[e] = -1; }
                 /* Pure-black (#000000) void with zero binocular disparity conflict */
@@ -2201,9 +3014,7 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
         }
         proj_views[e].subImage.swapchain = swapchains_[e].handle;
         proj_views[e].subImage.imageRect.offset = {0, 0};
-        proj_views[e].subImage.imageRect.extent = {
-            static_cast<int32_t>(swapchains_[e].width),
-            static_cast<int32_t>(swapchains_[e].height)};
+        proj_views[e].subImage.imageRect.extent = {active_w, active_h};
         proj_views[e].subImage.imageArrayIndex = 0;
     }
 
@@ -2350,7 +3161,7 @@ void XrSessionHost::tick_frame(pico_xr_shm_t *shm, int ipc_conn_fd, bool guest_c
             last_consumed_submit_seq64_ > 0 &&
             frame_seq_ <= last_consumed_submit_seq64_ + 2) {
             const int64_t wake_lead_ns = static_cast<int64_t>(wake_lead_ms_) * 1000000LL;
-            if (wake_lead_ms_ < 14u && wake_lead_ns < period_ns) {
+            if (wake_lead_ns > 0 && wake_lead_ns + 500000LL < period_ns) {
                 int64_t t_early = t_wait_done + (period_ns - wake_lead_ns);
                 int64_t now = pico_now_ns();
                 if (t_early > now) {
@@ -2389,6 +3200,7 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                                              const AudioConsumer *audio) {
     if (gaze_valid) gaze_valid_frames_++;
     if (guest_ok) {
+        window_guest_frames_++;
         win_pose_to_submit_.push_back(pose_to_submit_ms);
         if (sess_pose_to_submit_.size() < 100000) sess_pose_to_submit_.push_back(pose_to_submit_ms);
         win_host_added_.push_back(host_added_ms);
@@ -2400,11 +3212,13 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
     }
     window_frames_++;
 
-    if (window_frames_ < 72) return;
+    const uint64_t flush_frames = static_cast<uint64_t>(std::max(60, static_cast<int>(std::lround(active_refresh_rate_))));
+    if (window_frames_ < flush_frames) return;
 
     int64_t now = pico_now_ns();
     double win_dt_s = static_cast<double>(now - window_start_ns_) / 1e9;
     double win_fps = (win_dt_s > 0.01) ? (static_cast<double>(window_frames_) / win_dt_s) : 0.0;
+    double win_guest_fps = (win_dt_s > 0.01) ? (static_cast<double>(window_guest_frames_) / win_dt_s) : 0.0;
     double sess_dt_s = (session_start_ns_ > 0) ? static_cast<double>(now - session_start_ns_) / 1e9 : win_dt_s;
     double sess_fps = (sess_dt_s > 0.01) ? (static_cast<double>(frame_seq_) / sess_dt_s) : win_fps;
 
@@ -2414,6 +3228,10 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
     double wh50 = percentile(win_host_added_, 0.50);
     double wh99 = percentile(win_host_added_, 0.99);
     double wg50 = percentile(win_guest_render_, 0.50);
+    double wgpu50 = percentile(win_gpu_ms_, 0.50);
+    double sgpu50 = percentile(sess_gpu_ms_, 0.50);
+    const uint32_t rep_active_w = (last_active_eye_w_ > 0) ? last_active_eye_w_ : eye_width_;
+    const uint32_t rep_active_h = (last_active_eye_h_ > 0) ? last_active_eye_h_ : eye_height_;
 
     /* Full-session stats for S4(a)-(c) 300s JSON audit */
     double sp50 = percentile(sess_pose_to_submit_, 0.50);
@@ -2444,21 +3262,25 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
     double gaze_pct = (frame_seq_ > 0)
                           ? (100.0 * static_cast<double>(gaze_valid_frames_) / static_cast<double>(frame_seq_))
                           : 0.0;
+    double gaze_age_p50 = percentile(sess_gaze_age_ms_, 0.50);
 
     XLOGI("S4_PERF mode=%s fps=%.2f (sess=%.2f %.1fs) host_added_ms[p50=%.2f p99=%.2f sess_p99=%.2f wake_p99=%.2f] "
-          "p2s_ms[p50=%.2f p99=%.2f] guest_ms_p50=%.2f frames=%llu/%llu timeouts=%llu repeated=%llu late=%llu "
-          "gaze=%.1f%% (%llu) audio_active_underruns=%llu empty=%llu (ring=%llu xrun=%d)",
+          "p2s_ms[p50=%.2f p99=%.2f] guest_ms_p50=%.2f gpu_ms_p50=%.2f res=%ux%u frames=%llu/%llu timeouts=%llu repeated=%llu late=%llu "
+          "guest_fps=%.2f gaze=%.1f%% (%llu age=%.1fms) audio_active_underruns=%llu empty=%llu (ring=%llu xrun=%d)",
           launch_mode_.c_str(), win_fps, sess_fps, sess_dt_s,
-          wh50, wh99, sh99, sw99, wp50, wp99, wg50,
+          wh50, wh99, sh99, sw99, wp50, wp99, wg50, wgpu50,
+          rep_active_w, rep_active_h,
           (unsigned long long)guest_frames_, (unsigned long long)frame_seq_,
           (unsigned long long)guest_timeouts_, (unsigned long long)repeated_frames_,
           (unsigned long long)late_frames_,
-          gaze_pct, (unsigned long long)gaze_valid_frames_,
+          win_guest_fps,
+          gaze_pct, (unsigned long long)gaze_valid_frames_, gaze_age_p50,
           (unsigned long long)active_underruns, (unsigned long long)ring_empty_cbs,
           (unsigned long long)ring_underruns, aaudio_xruns);
 
     if (!metrics_json_path_.empty()) {
-        bool host_gate = (sess_fps >= 71.5 && sh99 <= 2.0 && guest_timeouts_ == 0 && guest_frames_ > 0);
+        bool host_gate = (sess_fps >= static_cast<double>(active_refresh_rate_) - 0.5 &&
+                          sh99 <= 2.0 && guest_timeouts_ == 0 && guest_frames_ > 0);
         std::string tmp = metrics_json_path_ + ".tmp";
         FILE *f = std::fopen(tmp.c_str(), "w");
         if (f) {
@@ -2468,6 +3290,8 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                 "  \"launch_mode\": \"%s\",\n"
                 "  \"eye_width\": %u,\n"
                 "  \"eye_height\": %u,\n"
+                "  \"active_eye_width\": %u,\n"
+                "  \"active_eye_height\": %u,\n"
                 "  \"render_percent\": %u,\n"
                 "  \"wake_lead_ms\": %u,\n"
                 "  \"sharpen_mode\": \"%s\",\n"
@@ -2475,12 +3299,14 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                 "  \"target_refresh_hz\": %.2f,\n"
                 "  \"delivered_fps\": %.2f,\n"
                 "  \"window_fps\": %.2f,\n"
+                "  \"window_guest_fps\": %.2f,\n"
                 "  \"duration_s\": %.2f,\n"
                 "  \"host_added_latency_ms\": {\"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"count\": %zu},\n"
                 "  \"host_wake_to_endframe_ms\": {\"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"count\": %zu},\n"
                 "  \"pose_to_submit_ms\": {\"p50\": %.3f, \"p90\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"count\": %zu},\n"
                 "  \"guest_render_ms_p50\": %.3f,\n"
                 "  \"guest_render_ms\": {\"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f},\n"
+                "  \"gpu_render_ms_p50\": %.3f,\n"
                 "  \"total_frames\": %llu,\n"
                 "  \"guest_frames\": %llu,\n"
                 "  \"guest_timeouts\": %llu,\n"
@@ -2490,6 +3316,9 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                 "  \"eye_gaze_supported\": %s,\n"
                 "  \"eye_gaze_valid_frames\": %llu,\n"
                 "  \"eye_gaze_valid_frames_pct\": %.2f,\n"
+                "  \"gaze_age_ms_p50\": %.3f,\n"
+                "  \"gaze_vergence_diopters\": %.3f,\n"
+                "  \"gaze_deadband_deg\": %.3f,\n"
                 "  \"audio_aaudio_started\": %s,\n"
                 "  \"audio_ring_underruns\": %llu,\n"
                 "  \"audio_active_underruns\": %llu,\n"
@@ -2500,13 +3329,15 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                 "  \"s4_latency_gate_pass\": %s\n"
                 "}\n",
                 launch_mode_.c_str(),
-                eye_width_, eye_height_, render_percent_, wake_lead_ms_, sharpen_mode_.c_str(),
+                eye_width_, eye_height_, rep_active_w, rep_active_h,
+                render_percent_, wake_lead_ms_, sharpen_mode_.c_str(),
                 layer_settings_enabled_ ? "true" : "false",
-                active_refresh_rate_, sess_fps, win_fps, sess_dt_s,
+                active_refresh_rate_, sess_fps, win_fps, win_guest_fps, sess_dt_s,
                 sh50, sh95, sh99, shmax, sess_host_added_.size(),
                 sw50, sw95, sw99, swmax, sess_host_wake_to_end_.size(),
                 sp50, sp90, sp95, sp99, spmax, sess_pose_to_submit_.size(),
                 sg50, sg50, sg95, sg99,
+                sgpu50,
                 (unsigned long long)frame_seq_,
                 (unsigned long long)guest_frames_,
                 (unsigned long long)guest_timeouts_,
@@ -2516,6 +3347,9 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
                 eye_gaze_supported_ ? "true" : "false",
                 (unsigned long long)gaze_valid_frames_,
                 gaze_pct,
+                gaze_age_p50,
+                gaze_vergence_diopters_,
+                gaze_deadband_deg_,
                 (audio && audio->is_running()) ? "true" : "false",
                 (unsigned long long)ring_underruns,
                 (unsigned long long)active_underruns,
@@ -2533,11 +3367,16 @@ void XrSessionHost::record_metrics_and_flush(double pose_to_submit_ms, double ho
     win_host_added_.clear();
     win_host_wake_to_end_.clear();
     win_guest_render_.clear();
+    win_gpu_ms_.clear();
     window_frames_ = 0;
+    window_guest_frames_ = 0;
     window_start_ns_ = now;
 }
 
 void XrSessionHost::shutdown() {
+    close_pending_gpu_fences();
+    /* Destroy VkFramebuffer/VkImageView wrappers referencing OpenXR swapchain images BEFORE xrDestroySwapchain */
+    compositor_.release_swapchain_targets();
     if (hud_swapchain_.handle != XR_NULL_HANDLE) {
         xrDestroySwapchain(hud_swapchain_.handle);
         hud_swapchain_.handle = XR_NULL_HANDLE;

@@ -103,6 +103,10 @@ echo "=== [2/6] Building clean-room libasound.so.2 (ALSA -> AAudio bridge) ==="
 bash "$ANDROID_ROOT/audio_shim/build_alsa_bridge.sh" "$BUILD_DIR"
 
 echo "=== [3/6] Building Khronos OpenXR-SDK loader & Bionic libpico_xr_host.so (NDK r29) ==="
+PLYX_DEBUG_APK_FLAG=0
+if [ "$MODE" = "debug" ]; then
+  PLYX_DEBUG_APK_FLAG=1
+fi
 cmake -G Ninja \
   -S "$ANDROID_ROOT/host_xr" \
   -B "$BUILD_DIR/cmake_host_arm64" \
@@ -110,6 +114,7 @@ cmake -G Ninja \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-29 \
   -DCMAKE_BUILD_TYPE=Release \
+  -DPLYX_DEBUG_APK="$PLYX_DEBUG_APK_FLAG" \
   -DANDROID_STL=c++_static
 cmake --build "$BUILD_DIR/cmake_host_arm64" --target pico_xr_host openxr_loader -j8
 

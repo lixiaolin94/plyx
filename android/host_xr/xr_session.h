@@ -62,18 +62,23 @@ public:
                     const AudioConsumer *audio = nullptr);
 
     void set_guest_wait_timeout_ns(int64_t ns) { guest_wait_timeout_ns_ = ns; }
+    void set_target_refresh_hz(float hz) { target_refresh_hz_ = (hz >= 85.0f) ? 90.0f : 72.0f; }
 
     VkCompositor &compositor() { return compositor_; }
     uint32_t eye_width() const { return eye_width_; }
     uint32_t eye_height() const { return eye_height_; }
     float    refresh_rate_hz() const { return active_refresh_rate_; }
     bool     eye_gaze_supported() const { return eye_gaze_supported_; }
+    bool     ever_had_submit() const { return ever_had_submit_; }
+    void     notify_boot_error();
 
 private:
     bool init_actions();
     void log_active_interaction_profiles(const char *reason);
     bool create_swapchains(uint32_t override_w, uint32_t override_h);
     void load_test_input_script();
+    void load_qa_visual_harness();
+    void flush_qa_burst_async();
     bool refresh_boot_hud(int64_t now_ns);
     bool refresh_loading_hud(int64_t now_ns);
     bool render_boot_hud_jni(const std::string &stage_line, int progress_pct, int elapsed_sec,
@@ -100,6 +105,10 @@ private:
     void publish_frame_state(pico_xr_shm_t *shm, XrTime display_time, XrDuration display_period,
                              int64_t t_pose_ns, XrView out_views[PICO_EYE_COUNT],
                              bool *out_gaze_valid);
+    void drain_pending_gpu_fences();
+    void enqueue_pending_gpu_fence(int src_sync_fd, uint64_t frame_seq,
+                                   int64_t guest_render_start_ns, int64_t guest_submit_ns);
+    void close_pending_gpu_fences();
     void record_metrics_and_flush(double pose_to_submit_ms, double host_added_ms,
                                   double host_wake_to_end_ms, double guest_render_ms,
                                   bool guest_ok, bool gaze_valid,
@@ -149,12 +158,29 @@ private:
     bool            perf_settings_enabled_ = false;
     bool            layer_settings_enabled_ = false;
     XrCompositionLayerSettingsFlagsFB layer_settings_flags_ = 0;
+    float           target_refresh_hz_ = 72.0f;
     float           active_refresh_rate_ = 72.0f;
 
-    uint32_t        render_percent_ = 64;
-    std::string     sharpen_mode_ = "normal";
-    uint32_t        eye_width_ = 1656;
-    uint32_t        eye_height_ = 1536;
+    uint32_t        render_percent_ = 84;
+    std::string     sharpen_mode_ = "off";
+    int             soft_aa_mode_ = 1;
+    std::string     soft_aa_mode_str_ = "soft";
+    uint32_t        host_upscale_percent_ = 0;
+    float           taa_alpha_ = 0.32f;
+    float           cas_strength_ = 0.25f;
+    pico_view_t     prev_taa_view_[PICO_EYE_COUNT]{};
+    uint64_t        prev_taa_seq_[PICO_EYE_COUNT]{0, 0};
+    uint32_t        prev_taa_recenter_seq_[PICO_EYE_COUNT]{0, 0};
+    uint32_t        prev_taa_w_[PICO_EYE_COUNT]{0, 0};
+    uint32_t        prev_taa_h_[PICO_EYE_COUNT]{0, 0};
+    bool            taa_hist_valid_[PICO_EYE_COUNT]{false, false};
+    int             taa_ping_[PICO_EYE_COUNT]{0, 0};
+    uint32_t        eye_width_ = 2176;
+    uint32_t        eye_height_ = 2016;
+    uint32_t        rec_eye_w_ = 2592;
+    uint32_t        rec_eye_h_ = 2400;
+    float           last_gaze_ndc_x_[PICO_EYE_COUNT]{0.0f, 0.0f};
+    float           last_gaze_ndc_y_[PICO_EYE_COUNT]{0.0f, 0.0f};
     EyeSwapchain    swapchains_[PICO_EYE_COUNT]{};
     VkCompositor    compositor_;
 
@@ -173,8 +199,10 @@ private:
     int64_t         last_hud_refresh_ns_ = 0;
     int64_t         last_boot_stage_read_ns_ = 0;
     std::string     cached_boot_stage_line_;
+    std::string     last_logged_boot_stage_;
     bool            hud_uploaded_once_ = false;
     bool            hud_disabled_logged_ = false;
+    bool            guest_fatal_error_ = false;
     bool            boot_quad_needs_anchor_ = true;
     XrPosef         boot_quad_pose_{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.55f, -1.75f}};
     std::vector<uint8_t> hud_rgba_buf_;
@@ -196,6 +224,7 @@ private:
     /* P1: Floor-preserving horizontal recenter state + per-frame snapshot ring */
     struct FrameRecenterSnapshot {
         uint64_t              frame_seq = 0;
+        uint32_t              recenter_seq = 0;
         pico_recenter_xform_t xform{0.0f, 0.0f, 0.0f};
     };
     pico_recenter_xform_t recenter_xf_{0.0f, 0.0f, 0.0f};
@@ -210,7 +239,14 @@ private:
     float                 prev_local_z_ = 0.0f;
     int                   recenter_local_cooldown_frames_ = 0;
     FrameRecenterSnapshot recenter_ring_[PICO_RING_SLOTS]{};
+    struct FrameGazeSnapshot {
+        uint64_t frame_seq = 0;
+        float    ndc_x[PICO_EYE_COUNT]{0.0f, 0.0f};
+        float    ndc_y[PICO_EYE_COUNT]{0.0f, 0.0f};
+    };
+    FrameGazeSnapshot     gaze_ring_[PICO_RING_SLOTS]{};
     pico_recenter_xform_t last_valid_sub_xform_{0.0f, 0.0f, 0.0f};
+    uint32_t              last_valid_sub_recenter_seq_ = 0;
 
     /* Clean-room per-hand pose/velocity history queues & button hysteresis */
     pico_hand_pose_history_t hand_hist_[PICO_HAND_COUNT]{};
@@ -220,6 +256,51 @@ private:
     bool                     logged_grip_aim_delta_[PICO_HAND_COUNT]{false, false};
     bool                     logged_focused_profiles_ = false;
     int64_t                  last_ctrl_vel_log_ns_ = 0;
+
+    /* Gaze stereo vergence (XR-3) & fixation deadband smoothing */
+    float           gaze_vergence_diopters_ = 0.85f;
+    float           foveal_radius_ = 0.22f;
+    float           gaze_deadband_deg_ = 0.8f;
+    bool            gaze_filter_has_state_ = false;
+    pico_quat_t     gaze_filtered_ori_{0.0f, 0.0f, 0.0f, 1.0f};
+    int64_t         gaze_last_sample_ns_ = 0;
+    std::vector<double> sess_gaze_age_ms_;
+
+    /* Step 0: Optional deterministic visual QA micro-jitter + RAM-ring DMA-BUF burst capture */
+    struct QaPoseSnapshot {
+        uint64_t frame_seq = 0;
+        double   delta_yaw_rad = 0.0;
+        double   delta_pitch_rad = 0.0;
+        float    gaze_ndc_x = 0.0f;
+        float    gaze_ndc_y = 0.0f;
+    };
+    struct QaCapturedFrameMeta {
+        uint64_t frame_seq = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t guest_width = 0;
+        uint32_t guest_height = 0;
+        double   delta_yaw_rad = 0.0;
+        double   delta_pitch_rad = 0.0;
+        float    gaze_ndc_x = 0.0f;
+        float    gaze_ndc_y = 0.0f;
+    };
+    bool            qa_harness_enabled_ = false;
+    uint64_t        qa_anchor_frame_ = 0;
+    uint32_t        qa_burst_frames_ = 0;
+    double          qa_amp_yaw_deg_ = 0.12;
+    double          qa_amp_pitch_deg_ = 0.09;
+    float           qa_gaze_yaw_deg_ = 0.0f;
+    float           qa_gaze_pitch_deg_ = 0.0f;
+    bool            qa_frozen_valid_ = false;
+    uint64_t        qa_start_seq_ = 0;
+    pico_pose_t     qa_frozen_hmd_{};
+    XrView          qa_frozen_views_[PICO_EYE_COUNT] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    QaPoseSnapshot  qa_pose_ring_[PICO_RING_SLOTS]{};
+    std::vector<uint8_t> qa_ram_ring_;
+    std::vector<QaCapturedFrameMeta> qa_captured_meta_;
+    uint32_t        qa_captured_count_ = 0;
+    bool            qa_flushed_ = false;
 
     /* Optional automated controller test-injection script (0 overhead when absent) */
     std::vector<TestInputEntry> test_input_entries_;
@@ -255,6 +336,7 @@ private:
     int64_t         session_start_ns_ = 0;
     int64_t         window_start_ns_ = 0;
     uint64_t        window_frames_ = 0;
+    uint64_t        window_guest_frames_ = 0;
 
     std::vector<double> win_pose_to_submit_;
     std::vector<double> win_host_added_;          /* Gated: t_xrEndFrame_done - guest_submit_ns */
@@ -265,6 +347,25 @@ private:
     std::vector<double> sess_host_added_;
     std::vector<double> sess_host_wake_to_end_;
     std::vector<double> sess_guest_render_;
+
+    /* Wave 15: Hardware sync_file GPU completion timer for true Guest+Host GPU load */
+    struct PendingGpuFenceSample {
+        int      fd = -1;
+        uint64_t frame_seq = 0;
+        int64_t  guest_render_start_ns = 0;
+        int64_t  guest_submit_ns = 0;
+    };
+    static constexpr int kPendingGpuFenceSlots = 4;
+    PendingGpuFenceSample pending_gpu_fences_[kPendingGpuFenceSlots]{};
+    int                   pending_gpu_fence_head_ = 0;
+    int64_t               last_gpu_done_ns_ = 0;
+    double                ema_gpu_ms_ = 0.0;
+    uint32_t              last_measured_gpu_us_ = 0;
+    uint32_t              last_active_eye_w_ = 0;
+    uint32_t              last_active_eye_h_ = 0;
+    bool                  gpu_fence_ioctl_warned_ = false;
+    std::vector<double>   win_gpu_ms_;
+    std::vector<double>   sess_gpu_ms_;
 
     std::string     metrics_json_path_;
 };

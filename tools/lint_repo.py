@@ -767,13 +767,13 @@ def check_run_plyx_preset_invariants(root: Path, _files: list[Path]) -> list[str
         return errs
 
     hm_txt = read_text_safe(host_main)
-    if not re.search(r'render_percent"\s*,\s*64\s*\)', hm_txt):
-        errs.append("android/host_xr/host_main.cpp: default render_percent is not 64")
+    if not re.search(r'render_percent"\s*,\s*84\s*\)', hm_txt):
+        errs.append("android/host_xr/host_main.cpp: default render_percent is not 84")
     xh_txt = read_text_safe(xr_hdr)
-    if not re.search(r"render_percent_\s*=\s*64\b", xh_txt):
-        errs.append("android/host_xr/xr_session.h: default render_percent_ is not 64")
-    if not re.search(r"eye_width_\s*=\s*1656\b", xh_txt) or not re.search(r"eye_height_\s*=\s*1536\b", xh_txt):
-        errs.append("android/host_xr/xr_session.h: default eye dimensions are not 1656x1536")
+    if not re.search(r"render_percent_\s*=\s*84\b", xh_txt):
+        errs.append("android/host_xr/xr_session.h: default render_percent_ is not 84")
+    if not re.search(r"eye_width_\s*=\s*2176\b", xh_txt) or not re.search(r"eye_height_\s*=\s*2016\b", xh_txt):
+        errs.append("android/host_xr/xr_session.h: default eye dimensions are not 2176x2016")
 
     try:
         env_def = _probe_run_plyx_env(run_sh, None)
